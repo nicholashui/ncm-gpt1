@@ -1,0 +1,726 @@
+\documentclass[11pt]{article}
+
+% arXiv-like single-column preprint.
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds,shapes.geometric,shapes.multipart}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{microtype}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\hypersetup{
+  pdftitle={NCM-GPT1: Gradient Training of a GPT-1-Scale Next-Concept Model on BookCorpus},
+  pdfauthor={Nicholas Hui}
+}
+
+\setlist[itemize]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{1.2em}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+
+\newcommand{\NCM}{NCM}
+\newcommand{\sys}{NCM-GPT1}
+
+\title{\textbf{NCM-GPT1}: Gradient Training of a GPT-1-Scale\\
+Next-Concept Model on BookCorpus}
+\author{Nicholas Hui}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We give a complete account of official Next-Concept Modeling (\NCM{}) as realized in \sys{}, a GPT-1-scale next-concept generator trained by gradient descent on an open BookCorpus reconstruction.
+The campaign is the public repository \texttt{nicholashui/ncm-gpt1} together with the official Kaggle kernel \texttt{nicholashuihk/ncm-gpt-1-train} (private), run on Tesla T4~$\times$~2.
+A residual VQ tokenizer with 23 square levels $[1,4,9,\ldots,484,512]$ (sum $4307$) was trained first to $100{,}000$ steps and then frozen.
+The generator---$12$ layers $\times$ width $768$ $\times$ $12$ heads, $101{,}688{,}854$ parameters ($101{,}376{,}278$ non-embedding)---was then trained for a planned $100{,}000$ teacher-forcing steps on $524{,}032$ packed training windows ($261{,}887{,}015$ tokens from $2{,}927$ documents, plus $256$ held-out windows).
+After an earlier packing hang (kernel~v6), packing-poll reuse, and four completed generator resumes (v5, v7, v8, v9), kernel~v10 reached step $100{,}000/100{,}000$ with \texttt{finished=true} and exit~$0$.
+The last official jsonl record is $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong.
+We report held-out per-level code cross-entropy, which remains comparable across recipe changes, and we refuse to compare scalar \texttt{loss}/\texttt{val\_loss} across the $\alpha=0$ segment, the $\alpha=0.5$ segment, and the $\mathrm{mid\_aux}=0.5$ segment that begins at generator step $54{,}684$ (kernel~v9, not v8).
+At step $100{,}000$, validation $\mathrm{ce\_first}/\mathrm{ce\_mid}/\mathrm{ce\_last}=4.595/5.375/1.177$; the accompanying $\mathrm{val\_loss}=6.842$ includes $\mathrm{mid\_aux}$ and is not comparable to the last pre-aux validation total $4.214$ at step $54{,}000$.
+No GLUE score, and no official 2018 OpenAI GPT-1 BooksCorpus score, is claimed: those evaluations were not run in this campaign.
+A small character-level MiniGPT-style transformer on Tiny Shakespeare ($4$ layers $\times$ $128$ $\times$ $4$ heads, \texttt{block\_size}=$64$, $2{,}500$ steps, Pre-LN and Post-LN) is discussed only as an incomparable scale reference, not as the 2018 GPT-1 paper curve.
+Source of record after merge is repository \texttt{main} at \texttt{007e55b0b2c937831ca4e2a4c2bb7ca77b373750} (pull request~\#1, merged $2026$-$11$-$23$~$07$:$21$ Asia/Hong\_Kong).
+This paper does not release weights and does not claim a Hugging Face upload.
+NCM-iWSP-GPT1 is a later, separate line of work and is not studied here.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Next-Concept Modeling (\NCM{}) replaces left-to-right next-token prediction with a coarse-to-fine hierarchy of discrete residual codes~\citep{kumbong2026ncm,hazy2026ncmcode}.
+A fixed-length token window is encoded by a residual vector-quantized autoencoder; the generator then predicts every code at one level in parallel, conditioned on the cumulative reconstruction of coarser levels.
+Generation therefore takes $K\ll L$ steps rather than one step per token.
+This paper is a complete experimental record of official \NCM{} as trained in \sys{}~\citep{hui2026ncmgpt1}: a GPT-1-scale~\citep{radford2018gpt} next-concept model, trained by gradient descent on \texttt{lucadiliello/bookcorpusopen}~\citep{dilillo2020bookcorpusopen}, an open reconstruction of BookCorpus~\citep{zhu2015bookcorpus}.
+
+The formal name of the system is \sys{}.
+It is not a reproduction of the 2018 OpenAI GPT-1 weights, and it is not a next-token language model with a GPT-1 trunk that emits BPE tokens.
+The transformer body is sized to the GPT-1 scale---$12$ layers, width $768$, $12$ attention heads, context $L=512$---but the training target is the official two-stage \NCM{} objective.
+A later and separate line of work, NCM-iWSP-GPT1, is not part of this campaign and is not evaluated here.
+
+The official training campaign ran on Kaggle Tesla T4~$\times$~2, through a private kernel.
+Tokenizer training reached its planned $100{,}000$ steps in an earlier kernel session and was skipped thereafter.
+Generator training was split across time-budgeted sessions of at most $11.5$ hours plus a $15$-minute reserve.
+Kernel~v5 produced the first long generator run; v6 died during packing in an NCCL watchdog timeout and contributed no training step; v7 introduced a packing-poll fix, live validation, and $\alpha=0.5$; v8 continued at per-GPU batch~$4$; v9 returned to batch~$2$ and switched on $\mathrm{mid\_aux}=0.5$; v10 finished the $100{,}000$-step budget.
+
+Three methodological points govern every number in this paper.
+First, the scalar training and validation totals are not comparable across the mid-campaign changes to level weighting, and they are not comparable to the small character-level GPT baseline described in Section~\ref{sec:baseline}.
+Second, the fairer progress signals are the raw per-level means $\mathrm{ce\_first}$, $\mathrm{ce\_mid}$, $\mathrm{ce\_last}$, and $\mathrm{ce\_levels}$ (and their validation counterparts).
+Third, we do not present unmeasured, cancelled, or unfinished work as completed results, and we do not invent official-task scores that this campaign did not run.
+
+Section~\ref{sec:related} places official \NCM{} and residual vector quantization in context, without turning the paper into a survey of later Model~N work.
+Section~\ref{sec:prelim} fixes notation for tokens, residual codes, the $23$-level schedule, and why weighted totals can jump when the recipe changes.
+Section~\ref{sec:method} specifies the \sys{} architecture, the two-stage recipe, corruption, $\alpha$ and $\mathrm{mid\_aux}$, and the Kaggle session design.
+Section~\ref{sec:experiments} reports the verified campaign protocol, session table, curves, per-level CE, and T4 throughput.
+Sections~\ref{sec:limits} and~\ref{sec:conclusion} state what is not claimed.
+
+\section{Related work}
+\label{sec:related}
+
+Official Next-Concept Modeling~\citep{kumbong2026ncm} is the starting point for this paper, not a variant we re-derive.
+The official account encodes a window into $K$-level residual VQ-VAE codes~\citep{vandenoord2017vqvae,zeghidour2021soundstream}, predicts all codes of a level in parallel, and generates in $K\ll L$ steps.
+The accompanying implementation~\citep{hazy2026ncmcode} uses a shallow tokenizer (often $\texttt{enc\_layers}=0$, $\texttt{dec\_layers}=1$), rotary position embeddings~\citep{su2024roformer}, query-key normalization~\citep{henry2020qknorm}, block-diagonal attention, and optional tying of output heads to the codebook.
+Level~$0$ may be excluded from the transformer predictor and sampled from a unigram, so that generation still begins with a single coarse code.
+We adopt those design choices as they appear in \sys{} and cite the official paper for the modeling thesis; we do not restate official downstream numbers that we did not re-run.
+
+The generator trunk is sized after GPT-1~\citep{radford2018gpt}: a $12\times 768\times 12$ transformer~\citep{vaswani2017attention} over a $512$-token window.
+The surface vocabulary is the GPT-2 BPE tokenizer~\citep{radford2019gpt2} with an added pad token, matching the official \NCM{} open-web text configuration, not the 2018 GPT-1 BPE vocabulary as a reproduced artifact.
+That scale choice is about capacity and context, not about claiming the 2018 BooksCorpus pre-training result.
+
+Residual and multi-scale vector quantization has a long record in discrete representation learning, including VQ-VAE~\citep{vandenoord2017vqvae} and residual / multi-scale codecs such as SoundStream~\citep{zeghidour2021soundstream}.
+Ordered coarse-to-fine latent structure is also related to nested dropout~\citep{rippel2014nested}.
+Input-code corruption during teacher forcing is a scheduled noise process on discrete codes, in the same broad family as scheduled sampling~\citep{bengio2015scheduled}, but the \sys{} schedule is a \emph{per-level} linear interpolation that does not anneal over training steps.
+
+This paper is only about official \NCM{} and the \sys{} gradient-training campaign.
+It is not another overview of later systems built on top of \sys{}.
+
+\section{Preliminaries}
+\label{sec:prelim}
+
+\subsection{Tokens, residual codes, and the 23-level schedule}
+
+Let $\mathcal{T}$ be the GPT-2 BPE vocabulary, extended with a pad token.
+In the campaign configuration the input vocabulary size is $50{,}304$ and the prefix pad id is $50{,}257$.
+A window $x^{1:L}$ of length $L=512$ is encoded by a residual VQ stack into codes $r_0,\ldots,r_{22}$ with lengths
+\begin{equation}
+  \ell_k =
+  \begin{cases}
+    (k+1)^2 & k=0,\ldots,21,\\
+    512 & k=22,
+  \end{cases}
+  \label{eq:ell}
+\end{equation}
+that is, the square schedule $1^2,2^2,\ldots,22^2$ with $512$ in place of $23^2=529$.
+The lengths sum to $4307$.
+Each cell at level $k$ selects an index in a codebook of size $4096$.
+A frozen decoder $p_\psi$ maps the cumulative reconstruction back to tokens.
+Figure~\ref{fig:levels} sketches the early squares; Appendix~\ref{app:levels} lists every length.
+The generator predicts levels $k=1,\ldots,22$ only ($22$ predicted levels, total length $4306$).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.28cm,y=0.28cm,font=\scriptsize]
+\foreach \k/\ell in {0/1,1/4,2/9,3/16,4/25,5/36,6/49,7/64} {
+  \pgfmathsetmacro{\s}{sqrt(\ell)}
+  \fill[blue!15] ({\k*3.2},0) rectangle ++({\s*0.55},{\s*0.55});
+  \draw[blue!50!black] ({\k*3.2},0) rectangle ++({\s*0.55},{\s*0.55});
+  \node at ({\k*3.2+0.35},-1.1) {$k{=}\k$};
+  \node at ({\k*3.2+0.35},-2.0) {$\ell{=}\ell$};
+}
+\node[anchor=west] at (0,-3.4) {Early square levels (schematic scale). The full schedule continues to $k{=}22$, $\ell{=}512$.};
+\node[anchor=west] at (0,-4.4) {Codebook size $4096$ at every level; context $L{=}512$; the generator predicts $k{=}1..22$ only.};
+\end{tikzpicture}
+\caption{Square residual-level schedule used by \sys{}. Level~$0$ (one cell) is sampled from \texttt{inference.level0\_unigram} at generation time; levels $1$--$22$ are generator targets. The last length is $512$ rather than $23^2=529$.}
+\label{fig:levels}
+\end{figure}
+
+\subsection{Generator factorization}
+
+Teacher forcing uses a prefix of length~$1$ (a pad / end-of-text token, with \texttt{raw\_token\_prefix=true}) together with the residual codes.
+The transformer input sequence is therefore prefix plus all $23$ levels, length $1+4307=4308$ in the natural packing of codes; logged \texttt{seq\_len} in the official jsonl is $4307$ for the code portion.
+Attention is block-diagonal across levels (chunked scaled-dot-product attention on Kaggle; Flex Attention off).
+Within a level, every code is predicted in parallel given the cumulative reconstruction of coarser levels.
+Unconditional generation samples $r_0$ from the training unigram stored on the checkpoint, then emits $r_1,\ldots,r_{22}$ one level at a time, then decodes tokens.
+Figure~\ref{fig:pipeline} summarizes the two-stage factorization.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.42cm and 0.42cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=blue!6},
+  g/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=green!8},
+  o/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=orange!10},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (tok) {GPT-2 BPE\\$x^{1:512}$};
+\node[b,right=of tok] (vq) {residual VQ-VAE\\tokenizer (frozen\\after stage 1)};
+\node[g,right=of vq] (codes) {codes $r_{0:22}$\\$\sum\ell_k=4307$};
+\node[o,below=1.15cm of codes] (l0) {sample $r_0$\\from unigram};
+\node[g,left=of l0] (gen) {NextConceptTransformer\\$12\times 768\times 12$\\predict $r_{1:22}$ in parallel\\per level};
+\node[b,left=of gen] (dec) {VQ decode\\$512$ tokens};
+\draw[arr] (tok)--(vq)--(codes);
+\draw[arr] (codes)--(gen);
+\draw[arr] (l0)--(gen);
+\draw[arr] (gen)--(dec);
+\node[font=\small\bfseries] at ($(tok)!0.5!(codes)+(0,0.85)$) {Stage 1: train tokenizer, then freeze};
+\node[font=\small\bfseries] at ($(gen)!0.5!(dec)+(0,-0.95)$) {Stage 2: teacher-force the generator};
+\end{tikzpicture}
+\caption{Two-stage \sys{} factorization. The tokenizer is trained first (token CE plus VQ loss) and then held frozen. The generator is trained with teacher forcing on residual codes; at inference, level~$0$ is sampled from a unigram and is not a transformer output (\texttt{query\_level0=false}, \texttt{predict\_level0=false}).}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Code cross-entropy and incomparable totals}
+\label{sec:ce}
+
+Let $\ell_k$ run over the $22$ \emph{predicted} lengths and let $\mathrm{CE}_k$ be the mean cross-entropy of level $k$ (average over batch and over the $\ell_k$ cells).
+The official weighting~\citep{hui2026ncmgpt1}, implemented as \texttt{level\_weights} in the merged source, is
+\begin{equation}
+  w_k \;=\; \frac{\ell_k^{-\alpha}}{\sum_j \ell_j^{1-\alpha}},
+  \label{eq:wk}
+\end{equation}
+which satisfies $\sum_k \ell_k\, w_k = 1$.
+The weighted generator term is therefore a weighted mean of per-position code CE.
+When $\alpha=0$ and $\mathrm{mid\_aux}=0$, this is the paper ELBO: every code \emph{position} has the same weight, so long fine levels dominate the scalar total.
+When $\alpha>0$, mass moves toward shorter levels; this is a documented departure from the ELBO.
+An additional term $\mathrm{mid\_aux}\cdot \overline{\mathrm{CE}}_{\mathrm{mid}}$ may be added, where $\overline{\mathrm{CE}}_{\mathrm{mid}}$ is the mean of the central third of predicted-level CEs (Section~\ref{sec:midaux}).
+The logged scalars \texttt{loss} and \texttt{val\_loss} include that term when it is on, so they must not be compared to earlier totals.
+
+The logged band scalars are different objects.
+In the training script,
+$\mathrm{ce\_first}=\mathrm{CE}_{0}$,
+$\mathrm{ce\_mid}=\mathrm{CE}_{\lfloor K/2\rfloor}$,
+and $\mathrm{ce\_last}=\mathrm{CE}_{K-1}$,
+with $K=22$ predicted levels.
+Thus $\mathrm{ce\_first}$ is the coarsest \emph{predicted} level (length $4$, not the unigram level of length $1$);
+$\mathrm{ce\_mid}$ is the single middle predicted level (length $144$);
+and $\mathrm{ce\_last}$ is the finest level (length $512$).
+They are per-level means, not the mid-band average used by $\mathrm{mid\_aux}$, not the weighted total, and not accuracy.
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Architecture and intended GPT-1-scale differences}
+\label{sec:arch}
+
+Table~\ref{tab:arch} contrasts 2018 GPT-1 with the \sys{} campaign configuration.
+The tokenizer is a multi-scale residual VQ-VAE with \texttt{embed\_dim}$=384$, $6$ heads in the sense of the official module's \texttt{n\_layers} field (that field is a head count, not stack depth), $\texttt{enc\_layers}=0$, and $\texttt{dec\_layers}=1$.
+The generator is a $12\times 768\times 12$ \texttt{NextConceptTransformer} with default MLP expansion $4\times$ (hidden width $3072$) unless a gated-FFN flag is set; the campaign config does not enable SwiGLU or GeGLU.
+Rotary embeddings (\texttt{rope\_base}$=100000$), query-key normalization, block-diagonal attention, \texttt{tie\_heads\_to\_codebook}, \texttt{tie\_heads\_learn\_scale}, and \texttt{tie\_heads\_bias} are enabled.
+A zero-initialized post-upsample convolution with kernel size $3$ is enabled, matching the official open-web text setting.
+
+\begin{table}[t]
+\centering
+\caption{Intended GPT-1-scale differences. Parameter counts were printed by the official Kaggle sessions (and agree with the repository README's instantiated counts): tokenizer $92{,}276{,}480$ total ($72.76$M non-embedding); generator $101{,}688{,}854$ total ($101{,}376{,}278$ non-embedding).}
+\label{tab:arch}
+{\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & 2018 GPT-1 & \sys{} (Kaggle campaign config) \\
+\midrule
+Predicts & next token, $L$ steps & residual codes, $K=23$ levels \\
+Within a level & sequential tokens & all codes in parallel \\
+Level~$0$ & --- & unigram sample; not a transformer target \\
+Surface vocab & BPE $\approx 40$k & GPT-2 BPE $+$ pad, $50{,}304$ \\
+Tokenizer & BPE only & residual VQ-VAE, then frozen \\
+Trunk & $12\times 768\times 12$, $L=512$ & same width and depth, $L=512$ \\
+Parameters & $\approx 117$M including token embeddings & generator $101.69$M; tokenizer is extra ($92.28$M) \\
+T4 attention & --- & chunked block-diagonal SDPA; Flex off \\
+T4 precision & --- & fp16 $+$ GradScaler (bf16 only if capability major $\ge 8$) \\
+\bottomrule
+\end{tabularx}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.38cm and 0.35cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=blue!6},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (pref) {prefix\\len $1$};
+\node[b,right=of pref] (rope) {RoPE $+$ QK Norm\\block-diagonal attn};
+\node[b,right=of rope] (stk) {$12$ blocks\\width $768$, $12$ heads};
+\node[b,right=of stk] (head) {heads tied\\to codebook};
+\node[b,right=of head] (out) {logits over\\$4096$, per cell};
+\draw[arr] (pref)--(rope)--(stk)--(head)--(out);
+\node[below=0.55cm of stk,align=center] {Gradient checkpointing on; post-upsample conv (kernel $3$, zero-init).\\Level~$0$ is not queried and not predicted by this stack.};
+\end{tikzpicture}
+\caption{\sys{} generator trunk as trained on Kaggle T4. The sequence is prefix plus residual codes, not $512$ tokens. Output heads are tied to the VQ codebooks.}
+\label{fig:arch}
+\end{figure}
+
+The generator is smaller than the often-quoted $\approx 117$M GPT-1 count because it does not carry a $40$k-token embedding table of hidden width $768$; it projects VQ dimension $384$ up to $768$ and ties output heads to the $4096$-entry codebooks.
+The tokenizer is an additional module, with $23$ codebooks of size $4096\times 384$ and two $50{,}304\times 384$ surface embeddings.
+
+\subsection{Training recipe}
+\label{sec:recipe}
+
+Stage~1 trains the VQ tokenizer with token cross-entropy (padding ignored) plus the vector-quantization loss, for $100{,}000$ steps, batch $8$ per GPU in the campaign config, peak learning rate $3\times 10^{-4}$, cosine decay to $3\times 10^{-5}$, $1{,}000$ warmup steps, and weight decay $0.01$.
+Stage~2 freezes the tokenizer and trains the generator for $100{,}000$ steps with Adam betas $(0.9,0.95)$, peak learning rate $3\times 10^{-4}$, floor $3\times 10^{-5}$, $500$ warmup steps, weight decay $0.1$, and gradient clip $1.0$.
+The default Kaggle generator batch after the merged pull request is $2$ per GPU with gradient checkpointing; kernels v7 and v8 used batch $4$ (Section~\ref{sec:throughput}).
+
+The corpus is \texttt{lucadiliello/bookcorpusopen}, split \texttt{train}, text field \texttt{text}.
+Windows are packed with a rule-based sentence splitter up to \texttt{max\_windows}$=524{,}288$.
+Kernel~v7 wrote a packed cache of $2{,}927$ documents / $261{,}887{,}015$ tokens $\to$ $524{,}288$ windows of length $512$ (train $524{,}032$, validation $256$), in $1{,}395$ seconds.
+Later sessions reused that cache when the cap, sentence-packing flag, and tokenizer pad/eos matched (Section~\ref{sec:kaggle}).
+
+\subsection{Corruption schedule}
+
+Teacher-forcing labels are clean codes.
+The \emph{input} codes are corrupted independently at each level by uniform replacement from that level's codebook.
+The rate decreases linearly from $p_{\max}=0.8$ at the coarsest level to $p_{\min}=0.2$ at the finest,
+\begin{equation}
+  p_k \;=\; p_{\max} - (p_{\max}-p_{\min})\,\frac{k}{K-1},\qquad K>1,
+  \label{eq:corrupt}
+\end{equation}
+and is \emph{not} annealed over training steps.
+With the logged $23$-level rate vector (including level~$0$ in the input), the endpoints are $0.8$ and $0.2$ and the middle rate is $0.5$.
+Logged \texttt{corrupt\_p\_first}/\texttt{mid}/\texttt{last} stay at $0.80/0.50/0.20$ throughout the later official jsonl.
+Figure~\ref{fig:corrupt} plots the schedule.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.92\linewidth,height=4.3cm,
+  xlabel={Level index $k$ (input codes, including level~$0$)},
+  ylabel={Corruption rate $p_k$},
+  xmin=0,xmax=22,ymin=0.15,ymax=0.85,
+  xtick={0,7,11,14,22},
+  ytick={0.2,0.5,0.8},
+  grid=major,grid style={gray!25},
+  tick label style={font=\small},
+  label style={font=\small},
+]
+\addplot[thick,blue!70!black,mark=*,mark size=1.1pt] coordinates {
+  (0,0.8)(1,0.772727)(2,0.745455)(3,0.718182)(4,0.690909)(5,0.663636)(6,0.636364)
+  (7,0.609091)(8,0.581818)(9,0.554545)(10,0.527273)(11,0.5)(12,0.472727)(13,0.445455)
+  (14,0.418182)(15,0.390909)(16,0.363636)(17,0.336364)(18,0.309091)(19,0.281818)
+  (20,0.254545)(21,0.227273)(22,0.2)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Per-level input-code corruption used in official generator logs ($p_{\max}=0.8$, $p_{\min}=0.2$). The schedule is linear in the level index and does not decay over steps. Labels remain clean.}
+\label{fig:corrupt}
+\end{figure}
+
+\subsection{Alpha and mid-level auxiliary loss}
+\label{sec:midaux}
+
+Configuration \texttt{config/gpt1.yaml} keeps $\alpha=0$, the paper ELBO.
+The merged Kaggle default in \texttt{config/kaggle.yaml} is $\alpha=0.5$, a documented departure, plus $\mathrm{mid\_aux}=0.5$.
+The auxiliary term is
+\begin{equation}
+  \mathrm{mid\_aux}\times \frac{1}{e-s}\sum_{k=s}^{e-1} \mathrm{CE}_k,
+  \qquad (s,e)=\Bigl\lfloor \tfrac{K}{3}\Bigr\rfloor,\;\Bigl\lfloor \tfrac{2K}{3}\Bigr\rfloor,
+  \label{eq:midaux}
+\end{equation}
+with $K=22$ predicted levels, so the index range is $[7,14)$ and the corresponding lengths are $81$ through $225$.
+Kernel v5 is treated in later official documentation and in the campaign join as $\alpha=0$ (the v5 jsonl did not yet record an \texttt{alpha} field).
+Kernels v7 and v8 logged $\alpha=0.5$ with no \texttt{mid\_aux} field.
+The first official jsonl record with $\mathrm{mid\_aux}=0.5$ is generator step $54{,}684$, the start of kernel~v9, not v8.
+Figure~\ref{fig:weights} contrasts the two ingredients.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw,rounded corners=1pt,align=center,inner sep=5pt},
+  arr/.style={-{Latex},thick}
+]
+\node[box,fill=blue!6] (a0) {$\alpha=0$\\paper ELBO\\equal weight per position\\fine levels dominate};
+\node[box,fill=orange!12,right=1.15cm of a0] (a05) {$\alpha=0.5$\\Kaggle default\\mass shifts to shorter levels\\still not aimed at the mid band};
+\node[box,fill=red!12,right=1.15cm of a05] (aux) {$\mathrm{mid\_aux}=0.5$\\from step $54{,}684$ (v9)\\mean CE of predicted $[7:14)$\\lengths $81$--$225$};
+\draw[arr] (a0)--(a05)--(aux);
+\node[below=0.7cm of a05,align=center,text width=0.95\linewidth] {Scalar \texttt{loss} and \texttt{val\_loss} change meaning at each arrow.\\$\mathrm{ce\_first}$, $\mathrm{ce\_mid}$, $\mathrm{ce\_last}$, and $\mathrm{ce\_levels}$ remain raw per-level means and stay comparable.};
+\end{tikzpicture}
+\caption{Level-weighting recipes used in the official campaign. The repository file \texttt{config/gpt1.yaml} keeps $\alpha=0$ without $\mathrm{mid\_aux}$. Kaggle $\alpha=0.5$ and $\mathrm{mid\_aux}=0.5$ are documented departures, not silent upgrades of the ELBO.}
+\label{fig:weights}
+\end{figure}
+
+\subsection{Kaggle session design}
+\label{sec:kaggle}
+
+Each official session launched, in substance,
+\begin{verbatim}
+python scripts/train_kaggle.py --hours 11.5 --reserve_minutes 15 \
+    --output_dir ... --config config/kaggle.yaml \
+    --batch_size {2 or 4} --gradient_checkpointing
+\end{verbatim}
+with Internet on, accelerator GPU T4 x2, and Save \& Run All.
+The driver skips a finished tokenizer, copies a previous \texttt{packed\_windows.pt} when present, and resumes the generator from \texttt{latest.pt}.
+On T4 (compute capability $7.5$), training uses chunked block-diagonal SDPA, Flex Attention off, fp16 with GradScaler, and gradient checkpointing.
+\texttt{torch.compile} was disabled.
+
+Kernel~v6 cloned a packing-poll work-in-progress, skipped the finished tokenizer, and resumed the generator at step $27{,}595$, but died during packing, before any training step.
+Rank~$1$ blocked in an NCCL barrier inside the pack-acquire path while rank~$0$ was still sentence-packing the $524{,}288$-window pool.
+The NCCL watchdog aborted after a $600{,}068$~ms collective timeout.
+The subsequent fix, used by v7 and later, is that peers poll the packed-cache file and do not enter a collective while packing runs; rank~$0$ publishes the file with an atomic replace.
+Figure~\ref{fig:resume} sketches the resume path.
+
+Validation, from v7 onward, runs every $1{,}000$ steps on rank~$0$ only, forward-only, batch size~$1$, over the $256$ held-out windows taken from the tail of the packed pool.
+The first live validation record is step $28{,}000$ on $2026$-$11$-$18$~$12$:$14$:$52$ Asia/Hong\_Kong.
+Kernel~v5 has no validation records in the official history jsonl.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.35cm and 0.4cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=blue!6},
+  r/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=red!12},
+  g/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=green!10},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (prev) {previous COMPLETE\\kernel output};
+\node[b,right=of prev] (tok) {tokenizer\\already finished?\\skip};
+\node[g,right=of tok] (pack) {packed cache\\hit: reuse\\miss: rank 0 packs,\\peers poll};
+\node[b,right=of pack] (res) {resume generator\\from latest.pt};
+\node[b,right=of res] (train) {train until\\time budget\\or $100{,}000$};
+\draw[arr] (prev)--(tok)--(pack)--(res)--(train);
+\node[r,below=0.85cm of pack] (v6) {v6: peer entered an NCCL barrier\\during packing; watchdog timeout; no step};
+\draw[arr,dashed] (v6)--(pack);
+\end{tikzpicture}
+\caption{Official Kaggle resume pipeline after the packing-poll fix. Kernel~v6 is the negative example that motivated polling instead of a packing-time NCCL barrier. Subsequent sessions log \texttt{cache=hit} when the packed file is reused.}
+\label{fig:resume}
+\end{figure}
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Protocol}
+\label{sec:protocol}
+
+Unless noted, every metric below is read from the official concatenated generator history jsonl carried through kernel~v10 ($2{,}005$ records, last step $100{,}000$), together with each session's status file and kernel logs where those logs are complete.
+Times in the jsonl are already in Asia/Hong\_Kong (\texttt{+08:00}).
+We do not upgrade a last-logged step to a checkpoint step without a status file or an explicit resume line, and we do not invent missing band values.
+
+The validation set is the $256$-window tail of the same packed BookCorpus Open pool used for training, not a separately sampled corpus and not a GLUE split.
+A ``step'' is one optimizer step.
+Tokens per step equal $(\text{per-GPU batch})\times(\text{world size }2)\times 512$: $2{,}048$ tokens/step at batch~$2$ and $4{,}096$ at batch~$4$.
+Throughput medians in Section~\ref{sec:throughput} skip the first twenty log points of each session as warmup.
+
+\subsection{Campaign versions v5--v10}
+\label{sec:campaign}
+
+Table~\ref{tab:sessions} is the session ledger.
+The official history jsonl logs every $50$ steps, so the last jsonl step of a time-budgeted session is typically slightly earlier than the checkpoint step recorded in \texttt{status.json}.
+
+\begin{table}[t]
+\centering
+\caption{Official \sys{} generator campaign on Kaggle Tesla T4~$\times$~2. Checkpoint steps come from \texttt{status.json} or from an explicit resume/save line. Last jsonl is the last history record in that session. Kernel~v6 produced no training step.}
+\label{tab:sessions}
+\setlength{\tabcolsep}{3.2pt}
+{\scriptsize
+\begin{tabular}{@{}llrrll@{}}
+\toprule
+Kernel & Result & Ckpt step & Last jsonl & Recipe & Notes \\
+\midrule
+v5 & completed run & $27{,}595^{\dagger}$ & $27{,}550$ & $\alpha=0$ (not yet logged) & batch $2$; no live val \\
+v6 & ERROR & --- & --- & --- & packing / NCCL hang \\
+v7 & COMPLETE, exit $0$ & $40{,}457$ & $40{,}450$ & $\alpha=0.5$ & batch $4$; wrote pack cache; first val \\
+v8 & COMPLETE, exit $0$ & $54{,}683$ & $54{,}650$ & $\alpha=0.5$ & batch $4$; cache=hit; time budget $11.25$h \\
+v9 & COMPLETE, exit $0$ & $80{,}930$ & $80{,}900$ & $\alpha=0.5$, $\mathrm{mid\_aux}=0.5$ & batch $2$; time budget $11.25$h \\
+v10 & COMPLETE, exit $0$ & $100{,}000$ & $100{,}000$ & same as v9 & \texttt{finished=true}; tokenizer skipped \\
+\bottomrule
+\end{tabular}}
+
+{\scriptsize $^{\dagger}$v5 checkpoint step as used by the official v7 resume line (``resumed generator \ldots at step $27595$''). A v5 \texttt{status.json} tree was not re-opened in this write-up; the last v5 jsonl step is $27{,}550$.}
+\end{table}
+
+\paragraph{v5.}
+The first long official generator session runs from $2026$-$11$-$15$~$14$:$23$:$42$ to $2026$-$11$-$16$~$01$:$33$:$42$ Asia/Hong\_Kong in the jsonl ($552$ points, steps $1$--$27{,}550$).
+The next official session resumed at checkpoint step $27{,}595$.
+First-step allocated memory was $3.129$~GiB; after warmup the median was $3.266$~GiB.
+
+\paragraph{v6.}
+This kernel is an error, not a result.
+It did not advance the official training step.
+
+\paragraph{v7.}
+Exit~$0$ on a time budget, checkpoint $40{,}457$.
+This session packed $2{,}927$ documents / $261{,}887{,}015$ tokens into $524{,}288$ windows (cache written), printed the parameter counts in Table~\ref{tab:arch}, logged $\alpha=0.5$, and produced the first live validation at step $28{,}000$.
+Per-GPU batch was $4$.
+
+\paragraph{v8.}
+Resumed at $40{,}457$, cache=hit, batch~$4$, $\alpha=0.5$, no $\mathrm{mid\_aux}$.
+The log states ``time budget reached after $11.25$ h at step $54683$; saving'', then exit~$0$.
+Status records \texttt{finished: false} at step $54{,}683$.
+
+\paragraph{v9.}
+First official $\mathrm{mid\_aux}=0.5$ record at step $54{,}684$ on $2026$-$11$-$22$~$08$:$37$:$40$ Asia/Hong\_Kong, with a session \texttt{hours} field of $0.011$, inconsistent with a full $\approx 23$-minute repack and consistent with cache reuse.
+The preserved v9 kernel log available for this paper is a mid-session tail and does not itself contain the packing line; v8 and v10 logs explicitly print \texttt{cache=hit}.
+Status: step $80{,}930$, \texttt{finished: false}, exit~$0$, ``time budget reached after $11.25$ h''.
+
+\paragraph{v10.}
+Resumed at $80{,}930$, tokenizer skipped, packing \texttt{cache=hit}, batch~$2$, $\alpha=0.5$, $\mathrm{mid\_aux}=0.5$.
+Both stages finished, exit~$0$, \texttt{finished=true} at $100{,}000/100{,}000$.
+Last jsonl time $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong.
+The kernel log's maximum timestamp is $29{,}525$~s ($8.20$~h of wall clock); the generator time-budget field at the last step is $8.163$~h.
+
+The tokenizer stage is recorded as finished at step $100{,}000$ in every later session's \texttt{status.json} and was skipped from v7 onward (and already skipped by the v6 attempt).
+A complete tokenizer jsonl through step $100{,}000$ was not re-measured for this paper, so we do not report a final tokenizer CE or reconstruction accuracy as a completed curve.
+
+\subsection{Training and validation curves}
+\label{sec:curves}
+
+Figure~\ref{fig:curves} plots official training loss, training $\mathrm{ce\_last}$, and validation bands.
+Faint traces are the raw $50$-step log; solid training curves are rolling medians of $21$ log points (about $1{,}050$ steps).
+Vertical joins mark the first official record of $\alpha=0.5$ (step $27{,}596$) and of $\mathrm{mid\_aux}=0.5$ (step $54{,}684$).
+The jump in the purple total-loss trace at the second join is a change of objective, not a sudden collapse of code CE: $\mathrm{ce\_last}$ and the validation bands continue smoothly.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/training_val_curves.png}
+\caption{Official \sys{} generator history through step $100{,}000$ ($2{,}005$ jsonl points). Scalar train and val totals are drawn in three recipe colors and must not be compared across the dashed joins. Training $\mathrm{ce\_last}$ and the three validation CE bands are raw per-level means and remain comparable. The last training loss $7.557$ is a single noisy step; the median of the last $21$ log points is $7.101$ (median $\mathrm{ce\_last}$ $1.453$).}
+\label{fig:curves}
+\end{figure}
+
+Table~\ref{tab:val} reports held-out metrics at milestones.
+At step $54{,}000$, the last validation of the no-$\mathrm{mid\_aux}$ segment, $\mathrm{val\_loss}=4.214$ and $\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.588/5.481/1.253$.
+(The summary JSON used in an earlier chart build omitted $\mathrm{val\_ce\_first}$ at this step; the value here is read from the official jsonl.)
+At step $80{,}000$, $\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.565/5.405/1.203$ and $\mathrm{val\_loss}=6.893$ (includes $\mathrm{mid\_aux}$).
+At step $100{,}000$, $\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.595/5.375/1.177$ and $\mathrm{val\_loss}=6.842$ (includes $\mathrm{mid\_aux}$, not comparable to $4.214$).
+Figure~\ref{fig:valce} shows the three comparable bands from the first live validation onward.
+
+\begin{table}[t]
+\centering
+\caption{Held-out per-level CE and scalar \texttt{val\_loss} from official jsonl. Totals after step $54{,}684$ include $\mathrm{mid\_aux}=0.5$ and must not be compared to earlier totals. Bands are comparable throughout.}
+\label{tab:val}
+{\small
+\begin{tabular}{@{}rrrrrc@{}}
+\toprule
+Step & $\mathrm{val\_ce\_first}$ & $\mathrm{val\_ce\_mid}$ & $\mathrm{val\_ce\_last}$ & $\mathrm{val\_loss}$ & $\mathrm{mid\_aux}$ \\
+\midrule
+$28{,}000$ & $4.745$ & $5.721$ & $1.477$ & $4.499$ & no \\
+$40{,}000$ & $4.702$ & $5.545$ & $1.318$ & $4.297$ & no \\
+$54{,}000$ & $4.588$ & $5.481$ & $1.253$ & $4.214$ & no \\
+$60{,}000$ & $4.608$ & $5.480$ & $1.267$ & $7.010$ & $0.5$ \\
+$80{,}000$ & $4.565$ & $5.405$ & $1.203$ & $6.893$ & $0.5$ \\
+$100{,}000$ & $4.595$ & $5.375$ & $1.177$ & $6.842$ & $0.5$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/val_ce_bands.png}
+\caption{Validation code-CE bands on the $256$ held-out windows, every $1{,}000$ steps from the first live validation at step $28{,}000$. These curves are raw per-level means and may be read across the $\mathrm{mid\_aux}$ join. $\mathrm{val\_ce\_mid}$ is the single middle predicted level (length $144$), not the $[7:14)$ mid-aux average.}
+\label{fig:valce}
+\end{figure}
+
+\subsection{Per-level cross-entropy}
+\label{sec:perlevel}
+
+Figure~\ref{fig:perlevel} shows all $22$ predicted-level validation CEs at steps $54{,}000$, $80{,}000$, and $100{,}000$.
+The profile is stable: a high mid-resolution hump (roughly lengths $81$--$225$, the $\mathrm{mid\_aux}$ band), a drop through the finer residual levels, and a distinctly lower finest level ($\ell=512$).
+From $54{,}000$ to $100{,}000$, most mid and fine levels decline modestly; $\mathrm{val\_ce\_last}$ falls from $1.253$ to $1.177$.
+The coarsest predicted level is comparatively flat ($4.588$ to $4.595$ at the endpoints, with $4.565$ at step $80{,}000$).
+The mid-resolution hump remains the highest band at the end of the budget: $\mathrm{val\_ce\_mid}=5.375$ at step $100{,}000$, against $5.481$ at step $54{,}000$.
+That is why $\mathrm{mid\_aux}$ was aimed at lengths $81$--$225$; we report the movement and do not claim that the auxiliary term is identified as the unique cause of the mid-band decline, because the run also continued for $45{,}317$ further steps under the same $\alpha=0.5$.
+These are still high absolute CEs on a $4096$-way codebook: $\mathrm{val\_ce\_last}=1.177$ is well below a uniform baseline of $\log 4096\approx 8.318$, but this paper does not convert those figures into token perplexity or a GLUE score.
+
+A note on train versus validation $\mathrm{ce\_last}$ is also in order.
+The last training step is noisy ($7.557$ total, $\mathrm{ce\_last}=1.861$); the last-$21$-point training median $\mathrm{ce\_last}$ is $1.453$, while held-out $\mathrm{val\_ce\_last}=1.177$.
+Training $\mathrm{ce\_last}$ is measured under input-code corruption; validation is a forward pass on clean held-out windows, so a lower validation band than the noisy train last step is expected and is not, by itself, a claim of generalization beyond BookCorpus Open.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/per_level_val_ce.png}
+\caption{Held-out per-level mean CE at three official milestones. The shaded interval is the $\mathrm{mid\_aux}$ index range $[7:14)$ (lengths $81$--$225$). Level~$0$ is not a generator target and is absent. The three curves are comparable; the scalar totals at $80{,}000$ and $100{,}000$ are not comparable to the $54{,}000$ total.}
+\label{fig:perlevel}
+\end{figure}
+
+\subsection{Throughput and memory on Kaggle T4}
+\label{sec:throughput}
+
+Figure~\ref{fig:thru} and Table~\ref{tab:thru} report session medians after warmup, plus the first logged memory point.
+Batch~$4$ (v7, v8) fitted at a $4.06$~GiB median without OOM, but tokens/s did not rise in proportion to the doubled token batch, and steps/s fell to about $0.34$--$0.36$.
+Kernels v9 and v10 therefore returned to batch~$2$, restoring about $0.69$ steps/s at $3.27$~GiB.
+That decision, recorded in pull request~\#1, is about the $100{,}000$-step time budget, not about an OOM at batch~$4$.
+On v10, the post-warmup median is $0.693$ steps/s and $1{,}420$ tokens/s, with memory $3.266$~GiB (first logged step $3.188$~GiB).
+
+\begin{table}[t]
+\centering
+\caption{Measured Kaggle T4~$\times$~2 throughput from official jsonl (median after twenty warmup log points). Memory is \texttt{max\_memory\_allocated} in GiB as logged.}
+\label{tab:thru}
+{\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Session & Batch / GPU & Med.\ steps/s & Med.\ tok/s & First mem.\ (GiB) & Med.\ mem.\ (GiB) \\
+\midrule
+v5 & $2$ & $0.687$ & $1{,}406$ & $3.129$ & $3.266$ \\
+v7 & $4$ & $0.342$ & $1{,}401$ & $4.029$ & $4.063$ \\
+v8 & $4$ & $0.364$ & $1{,}489$ & $4.029$ & $4.063$ \\
+v9 & $2$ & $0.687$ & $1{,}407$ & $3.188$ & $3.266$ \\
+v10 & $2$ & $0.693$ & $1{,}420$ & $3.188$ & $3.266$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/throughput_memory.png}
+\caption{Official session throughput and allocated memory on Tesla T4~$\times$~2. Batch~$4$ raised memory and lowered steps/s; tokens/s stayed near $1{,}400$--$1{,}490$ and did not justify remaining at batch~$4$ for a step-budgeted campaign.}
+\label{fig:thru}
+\end{figure}
+
+\subsection{Comparison caveats versus the small GPT baseline}
+\label{sec:baseline}
+
+A small transformer was trained for $2{,}500$ steps in two layer-norm placements, Pre-LN and Post-LN, as a MiniGPT-style character-level model with $\texttt{block\_size}=64$, $4$ layers $\times$ width $128$ $\times$ $4$ heads, and a $65$-symbol character vocabulary.
+The text domain is Tiny Shakespeare, as evidenced by the recorded evaluation prompts and samples (e.g.\ \texttt{ROMEO:}, \texttt{First Citizen:}).
+It is \emph{not} the 2018 OpenAI GPT-1 paper curve, it is not a BooksCorpus or BookCorpus Open run, and it is not a BPE language model at GPT-1 scale.
+At $2{,}500$ steps the recorded validation numbers are Pre-LN $\mathrm{val\_loss}=1.5896$, $\mathrm{val\_ppl}=4.902$, and Post-LN $\mathrm{val\_loss}=1.6463$, $\mathrm{val\_ppl}=5.188$.
+Parameter counts recorded with that run are $809{,}856$ (Pre-LN) and $809{,}600$ (Post-LN).
+Those numbers were not re-run for this paper; they are taken from the existing recorded summary.
+
+Figure~\ref{fig:base} places NCM-GPT1 $\mathrm{ce\_last}$ and the two Tiny Shakespeare validation losses on a common \emph{percent of planned steps} axis solely to discourage a raw overlay reading.
+The $x$-axis does not match wall-clock time, token budget, batch, vocabulary, or loss definition.
+NCM-GPT1 totals are weighted multi-level code CE under teacher-forcing corruption; the baseline is character-level next-symbol CE.
+The two cannot be ranked by a single loss number.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/incomparable_baseline.png}
+\caption{A cautionary overlay, not a bake-off. The horizontal axis is percent of each run's own planned steps ($100{,}000$ versus $2{,}500$). Horizontal dotted lines mark the Tiny Shakespeare Pre-LN and Post-LN validation losses at $2{,}500$ steps. These losses are not on a shared scale with NCM-GPT1 code CE, and the baseline is not the 2018 OpenAI GPT-1 BooksCorpus result.}
+\label{fig:base}
+\end{figure}
+
+\section{Limitations and what was not claimed}
+\label{sec:limits}
+
+This is a training-campaign paper, not a claim that \sys{} has matched or exceeded official \NCM{} paper numbers, GPT-1, or any later system.
+
+\begin{itemize}
+\item \textbf{No official-task scores.} We did not run GLUE, and we did not run the official 2018 OpenAI GPT-1 BooksCorpus evaluation, for \sys{}. Those scores are not estimated by proxy.
+\item \textbf{Incomparable totals.} Scalar \texttt{loss} and \texttt{val\_loss} are not comparable across $\alpha$ or $\mathrm{mid\_aux}$ changes, and they are not comparable to the small character-level GPT baseline.
+\item \textbf{Validation scope.} The $256$ held-out windows are the tail of the same packed BookCorpus Open pool. This is a held-out training-domain check, not a separate benchmark suite.
+\item \textbf{Tokenizer final curve not re-measured.} The tokenizer reached $100{,}000$ steps and was skipped afterwards. We do not publish a completed tokenizer loss/accuracy curve here, because a complete tokenizer jsonl was not re-opened for this write-up. Mid-run snapshots are not treated as finished results.
+\item \textbf{No weights release in this paper.} We do not include model weights and do not claim a Hugging Face release.
+\item \textbf{Repository snapshot.} Source of record is \texttt{main} at \texttt{007e55b0\ldots 3750} after pull request~\#1. That commit contains the T4 / mid-level-aux training source and a generic Kaggle training notebook under \texttt{notebooks/}. We do not claim that the v9 or v10 session notebooks, or the final campaign charts, were committed to the repository.
+\item \textbf{Out of scope.} A Chinese-corpus training run and a Colab resume are not part of the official Kaggle v5--v10 BookCorpus campaign reported here, and no results from those efforts are presented.
+\item \textbf{NCM-iWSP-GPT1} is a later, separate line of work and is not evaluated in this paper.
+\item \textbf{Generation quality} is not scored here. Adaptive early-stop and spatial expansion appear in the campaign config but are not reported as measured generation results.
+\end{itemize}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+\sys{} is a GPT-1-scale official Next-Concept Model trained by gradient descent on an open BookCorpus reconstruction, in a multi-session Kaggle Tesla T4~$\times$~2 campaign that reached its planned $100{,}000$ generator steps.
+The tokenizer was trained first and frozen; the generator was resumed through a packing-poll fix and through two documented departures from the paper ELBO, $\alpha=0.5$ and $\mathrm{mid\_aux}=0.5$.
+The honest progress signals are per-level code cross-entropies.
+On the held-out tail, $\mathrm{val\_ce\_last}$ moved from $1.253$ at the last pre-aux validation (step $54{,}000$) to $1.177$ at step $100{,}000$, while the mid-resolution levels remained the hardest band.
+Scalar totals must not be compared across those joins, and they must not be compared to a small character-level Tiny Shakespeare transformer.
+No GLUE or official 2018 GPT-1 score is claimed.
+The merged public source stands at \texttt{007e55b0b2c937831ca4e2a4c2bb7ca77b373750}; this paper does not itself release weights.
+
+\appendix
+\section{Level lengths}
+\label{app:levels}
+
+Table~\ref{tab:levels} lists the $23$ residual levels.
+Predicted-level indices used by $\mathrm{ce\_first}/\mathrm{ce\_mid}/\mathrm{ce\_last}$ and by $\mathrm{mid\_aux}$ are offset by one from $k$, because level~$0$ is not a generator target.
+For $K=22$, $\mathrm{ce\_mid}$ uses index $\lfloor 22/2\rfloor=11$ (length $144$), and $\mathrm{mid\_aux}$ uses $[7,14)$.
+
+\begin{table}[h]
+\centering
+\caption{Residual level lengths $\ell_k$. The generator predicts $k=1,\ldots,22$.}
+\label{tab:levels}
+{\small
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+$k$ & $\ell_k$ & $k$ & $\ell_k$ & $k$ & $\ell_k$ & $k$ & $\ell_k$ \\
+\midrule
+$0$ & $1$ & $6$ & $49$ & $12$ & $169$ & $18$ & $361$ \\
+$1$ & $4$ & $7$ & $64$ & $13$ & $196$ & $19$ & $400$ \\
+$2$ & $9$ & $8$ & $81$ & $14$ & $225$ & $20$ & $441$ \\
+$3$ & $16$ & $9$ & $100$ & $15$ & $256$ & $21$ & $484$ \\
+$4$ & $25$ & $10$ & $121$ & $16$ & $289$ & $22$ & $512$ \\
+$5$ & $36$ & $11$ & $144$ & $17$ & $324$ &  &  \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Configuration defaults}
+\label{app:config}
+
+Table~\ref{tab:cfg} records defaults that matter for interpreting the official run.
+Values are taken from the v10 session \texttt{config.yaml} and from the merged repository files \texttt{config/kaggle.yaml} and \texttt{config/gpt1.yaml}.
+
+\begin{table}[h]
+\centering
+\caption{Selected configuration defaults. Kaggle $\alpha$ and $\mathrm{mid\_aux}$ depart from \texttt{gpt1.yaml}.}
+\label{tab:cfg}
+{\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Item & \texttt{gpt1.yaml} (repo) & Official Kaggle campaign \\
+\midrule
+$\alpha$ & $0$ (paper ELBO) & $0.5$ from v7 \\
+$\mathrm{mid\_aux}$ & $0$ (absent / unused) & $0.5$ from v9, step $54{,}684$ \\
+Generator batch / GPU & not the T4 default & $2$ (v5, v9, v10); $4$ on v7--v8 \\
+Flex Attention & enabled in \texttt{gpt1.yaml} & off (chunked block SDPA) \\
+Precision & bf16 if capability major $\ge 8$ & T4: fp16 $+$ GradScaler \\
+Gradient checkpointing & optional & on \\
+\texttt{max\_windows} & --- & $524{,}288$ \\
+\texttt{val\_every} / \texttt{val\_windows} & --- & $1{,}000$ / $256$, rank $0$, batch $1$ \\
+\texttt{corrupt\_p\_max} / \texttt{p\_min} & $0.8$ / $0.2$ & same, by level, not by step \\
+Corpus & not fixed to one host set & \texttt{lucadiliello/bookcorpusopen} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Official session clocks}
+\label{app:clocks}
+
+Table~\ref{tab:clocks} lists verified first and last jsonl timestamps (Asia/Hong\_Kong) and the session time-budget field.
+
+\begin{table}[h]
+\centering
+\caption{Generator jsonl clocks by session. Kernel wall time for v10 is given separately in the text ($29{,}525$~s).}
+\label{tab:clocks}
+{\small
+\begin{tabular}{@{}llllr@{}}
+\toprule
+Session & First jsonl & Last jsonl & First step & Hours field (last) \\
+\midrule
+v5 & $2026$-$11$-$15$ $14$:$23$:$42$ & $2026$-$11$-$16$ $01$:$33$:$42$ & $1$ & $11.232$ \\
+v7 & $2026$-$11$-$18$ $11$:$53$:$21$ & $2026$-$11$-$18$ $22$:$43$:$43$ & $27{,}596$ & $11.245$ \\
+v8 & $2026$-$11$-$21$ $14$:$54$:$44$ & $2026$-$11$-$22$ $02$:$07$:$35$ & $40{,}458$ & $11.225$ \\
+v9 & $2026$-$11$-$22$ $08$:$37$:$40$ & $2026$-$11$-$22$ $19$:$51$:$18$ & $54{,}684$ & $11.238$ \\
+v10 & $2026$-$11$-$22$ $20$:$09$:$45$ & $2026$-$11$-$23$ $04$:$18$:$33$ & $80{,}931$ & $8.163$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{v10 session wall clock}
+\label{app:v10wall}
+
+For kernel~v10 we distinguish two clocks, both verified.
+The generator time-budget field in the last jsonl record is $8.162981$~h.
+The kernel log's maximum event timestamp is $29{,}525.328$~s, which is $8.201$~h of session wall time, with \texttt{exit 0} at $29{,}511$~s.
+The last history timestamp is $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

@@ -146,6 +146,10 @@ torchrun --nproc_per_node=2 train_tokenizer.py --config config/kaggle.yaml \
 - `n_layers` 在 VQ-VAE 的 Encoder / Decoder 裡是**注意力頭數**，不是層數；深度由 `enc_layers`（預設 0）與 `dec_layers`（預設 1）決定。
 - 加入 gpt2 的 `<|pad|>` 後，pad id 通常是 50257（與官方 OWT 設定相同）。訓練與生成會以實際 tokenizer 為準，不硬假設這個數字。
 
+## 梯度訓練論文
+
+完整的 **NCM-GPT1** 梯度訓練論文在 [`paper/en`](paper/en)（英文）與 [`paper/zh`](paper/zh)（繁體中文）。編譯 PDF：[`paper/en/NCM-GPT1-gradient-training-en.pdf`](paper/en/NCM-GPT1-gradient-training-en.pdf)（[`main.pdf`](paper/en/main.pdf)）、[`paper/zh/NCM-GPT1-gradient-training-zh.pdf`](paper/zh/NCM-GPT1-gradient-training-zh.pdf)（[`main-zh.pdf`](paper/zh/main-zh.pdf)）。目錄說明與編譯指令見 [`paper/README.md`](paper/README.md)。
+
 ## 授權
 
 `models/`、`tokenization/`、`utils/` 與根目錄 `LICENSE` 來自 HazyResearch / hermann kumbong，MIT License。本專案新增的訓練與測試腳本同樣以 MIT 釋出。論文：Hermann Kumbong 等，*Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation*，[arXiv:2610.14162](https://arxiv.org/abs/2610.14162)。

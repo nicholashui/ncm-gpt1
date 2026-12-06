@@ -1,0 +1,744 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\usepackage{microtype}
+\usepackage{indentfirst}
+\usepackage{float}
+\usepackage[hidelinks,unicode,pdfencoding=auto]{hyperref}
+\usepackage{url}
+\setlength{\emergencystretch}{3em}
+
+\setmainfont{Latin Modern Roman}
+\setmonofont{Latin Modern Mono}
+\setsansfont{Latin Modern Sans}
+\setCJKmainfont{Noto Serif CJK TC}[
+  BoldFont={Noto Serif CJK TC Bold},
+  ItalicFont={Noto Serif CJK TC},
+  ItalicFeatures={FakeSlant=0.2},
+  BoldItalicFont={Noto Serif CJK TC Bold},
+  BoldItalicFeatures={FakeSlant=0.2}
+]
+\setCJKsansfont{Noto Sans CJK TC}[BoldFont={Noto Sans CJK TC Bold}]
+\setCJKmonofont{Noto Sans Mono CJK TC}[BoldFont={Noto Sans Mono CJK TC Bold}]
+
+\hypersetup{
+  pdftitle={NCM-GPT1：在 BookCorpus 上對 GPT-1 規模下一概念模型的梯度訓練},
+  pdfauthor={Nicholas Hui}
+}
+
+\setlist[itemize]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{1.2em}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\renewcommand{\refname}{參考文獻}
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\figurename}{圖}
+\renewcommand{\tablename}{表}
+\renewcommand{\appendixname}{附錄}
+
+\newcommand{\NCM}{NCM}
+\newcommand{\sys}{NCM-GPT1}
+
+\title{\textbf{NCM-GPT1}：在 BookCorpus 上對 GPT-1 規模\\[0.25em]
+下一概念模型的梯度訓練\\[0.55em]
+{\large NCM-GPT1: Gradient Training of a GPT-1-Scale\\[0.15em]
+Next-Concept Model on BookCorpus}}
+\author{Nicholas Hui}
+\date{2026年12月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文完整記錄正式 Next-Concept Modeling（\NCM{}）在 \sys{} 中的實現：一個以梯度下降、在開放 BookCorpus 重建語料上訓練的 GPT-1 規模下一概念生成器。
+這場訓練戰役對應公開倉庫 \texttt{nicholashui/ncm-gpt1}，以及官方 Kaggle kernel \texttt{nicholashuihk/ncm-gpt-1-train}（私人），硬體為 Tesla T4~$\times$~2。
+殘差 VQ 分詞器採 23 個方形層級 $[1,4,9,\ldots,484,512]$（總長 $4307$），先訓練至 $100{,}000$ 步再凍結。
+生成器為 $12$ 層 $\times$ 寬度 $768$ $\times$ $12$ 頭，參數 $101{,}688{,}854$（非嵌入 $101{,}376{,}278$），再以教師強制在 $524{,}032$ 個打包訓練視窗上訓練，計劃 $100{,}000$ 步（$261{,}887{,}015$ 個標記，來自 $2{,}927$ 份文件，另加 $256$ 個保留視窗）。
+在較早的打包掛起（kernel 第 6 版）之後，經打包輪詢重用與四次已完成的生成器續訓（第 5、7、8、9 版），第 10 版到達 $100{,}000/100{,}000$ 步，\texttt{finished=true}，exit~$0$。
+官方 jsonl 最後一筆時間為 $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong。
+我們報告保留集每層碼交叉熵——此量在配方變更後仍可比較——並拒絕在 $\alpha=0$ 段、$\alpha=0.5$ 段，以及自生成器第 $54{,}684$ 步起（第 9 版，而非第 8 版）的 $\mathrm{mid\_aux}=0.5$ 段之間，比較純量 \texttt{loss}/\texttt{val\_loss}。
+第 $100{,}000$ 步時，驗證 $\mathrm{ce\_first}/\mathrm{ce\_mid}/\mathrm{ce\_last}=4.595/5.375/1.177$；同筆 $\mathrm{val\_loss}=6.842$ 含 $\mathrm{mid\_aux}$，不可與第 $54{,}000$ 步、加入輔助項之前的最後驗證總損失 $4.214$ 對讀。
+本文不宣稱任何 GLUE 分數，也不宣稱 2018 年 OpenAI GPT-1 的 BooksCorpus 正式分數：這些評測並未在本戰役中執行。
+一個小型字元級、MiniGPT 風格的 transformer（Tiny Shakespeare；$4$ 層 $\times$ $128$ $\times$ $4$ 頭，\texttt{block\_size}=$64$，$2{,}500$ 步，Pre-LN 與 Post-LN）只作為尺度不可比的參照，不是 2018 年 GPT-1 論文曲線。
+合併後的紀錄來源是倉庫 \texttt{main} 的 \texttt{007e55b0b2c937831ca4e2a4c2bb7ca77b373750}（pull request~\#1，於 $2026$-$11$-$23$~$07$:$21$ Asia/Hong\_Kong 合併）。
+本文不釋出權重，也不宣稱已上傳 Hugging Face。
+NCM-iWSP-GPT1 是較後、分開的一條工作線，本文不予研究。
+\end{abstract}
+
+\section{導論}
+\label{sec:intro}
+
+下一概念模型（Next-Concept Modeling，\NCM{}）不以由左到右預測下一個標記，而改以由粗到細的離散殘差碼階層為目標~\citep{kumbong2026ncm,hazy2026ncmcode}。
+固定長度的標記視窗先由殘差向量量化自編碼器編成碼；生成器再在同一層內並行預測該層全部碼，並以較粗層的累積重建為條件。
+因此生成步數是 $K\ll L$，而不是每個標記一步。
+本文完整記錄正式 \NCM{} 在 \sys{}~\citep{hui2026ncmgpt1} 中的梯度訓練：一個 GPT-1 規模~\citep{radford2018gpt} 的下一概念模型，語料為 \texttt{lucadiliello/bookcorpusopen}~\citep{dilillo2020bookcorpusopen}，即 BookCorpus 的開放重建~\citep{zhu2015bookcorpus}。
+
+系統的正式名稱是 \sys{}。
+它不是 2018 年 OpenAI GPT-1 權重的複製品，也不是以 GPT-1 軀幹發出 BPE 標記的下一標記語言模型。
+Transformer 本體按 GPT-1 規模設定——$12$ 層、寬度 $768$、$12$ 個注意力頭、上下文 $L=512$——但訓練目標是正式的兩階段 \NCM{} 目標。
+較後且分開的工作線 NCM-iWSP-GPT1 不屬於本戰役，本文亦不評估。
+
+官方訓練在 Kaggle Tesla T4~$\times$~2 上進行，使用私人 kernel。
+分詞器訓練在較早的 kernel 場次中達到計劃的 $100{,}000$ 步，此後皆跳過。
+生成器訓練依時間預算拆成多場，單場最多 $11.5$ 小時，另留 $15$ 分鐘存檔。
+第 5 版完成第一段長程生成器訓練；第 6 版在打包時因 NCCL 看門狗逾時失敗，沒有任何訓練步；第 7 版引入打包輪詢修正、實測驗證與 $\alpha=0.5$；第 8 版以每卡 batch~$4$ 續訓；第 9 版回到 batch~$2$ 並開啟 $\mathrm{mid\_aux}=0.5$；第 10 版跑完 $100{,}000$ 步預算。
+
+本文所有數字受三條方法原則約束。
+第一，純量訓練與驗證總損失在中途改變層級權重後不可比，也不可與第~\ref{sec:baseline} 節所述的小型字元級 GPT 基線相比。
+第二，較公正的進度訊號是原始每層平均 $\mathrm{ce\_first}$、$\mathrm{ce\_mid}$、$\mathrm{ce\_last}$ 與 $\mathrm{ce\_levels}$（及其驗證對應項）。
+第三，未測量、已取消或未完成的工作不以完成結果呈現，本戰役未執行的正式任務分數亦不臆造。
+
+第~\ref{sec:related} 節把正式 \NCM{} 與殘差向量量化放進脈絡，但不把本文寫成後續 Model~N 工作的綜述。
+第~\ref{sec:prelim} 節固定標記、殘差碼、23 層配置的符號，並說明加權總損失為何會在配方變更時跳升。
+第~\ref{sec:method} 節給出 \sys{} 架構、兩階段配方、腐蝕、$\alpha$ 與 $\mathrm{mid\_aux}$，以及 Kaggle 場次設計。
+第~\ref{sec:experiments} 節報告已核對的實驗規程、場次表、曲線、每層交叉熵與 T4 吞吐。
+第~\ref{sec:limits}、\ref{sec:conclusion} 節說明本文所不宣稱之事。
+
+\section{相關工作}
+\label{sec:related}
+
+正式 Next-Concept Modeling~\citep{kumbong2026ncm} 是本文的起點，而不是我們另行推導的變體。
+正式論述把視窗編成 $K$ 層殘差 VQ-VAE 碼~\citep{vandenoord2017vqvae,zeghidour2021soundstream}，同一層的碼全部並行預測，並以 $K\ll L$ 步生成。
+配套實作~\citep{hazy2026ncmcode} 使用淺層分詞器（經常 $\texttt{enc\_layers}=0$、$\texttt{dec\_layers}=1$）、旋轉位置編碼~\citep{su2024roformer}、查詢--鍵正規化~\citep{henry2020qknorm}、區塊對角注意力，以及可把輸出頭與碼本綁定的選項。
+第 $0$ 層可以不由 transformer 預測，而從前綴 unigram 取樣，生成仍由單一粗碼開始。
+我們依 \sys{} 中的實際設計採用這些選擇，並引用正式論文作為建模主張；我們不轉述自己並未重跑的正式下游數字。
+
+生成器軀幹依 GPT-1~\citep{radford2018gpt} 定尺度：在 $512$ 標記視窗上使用 $12\times 768\times 12$ 的 transformer~\citep{vaswani2017attention}。
+表層詞表是 GPT-2 BPE~\citep{radford2019gpt2} 加上 pad 標記，與正式 \NCM{} 的開放網路文字設定對齊，而不是作為 2018 年 GPT-1 BPE 詞表的復製品。
+這個尺度選擇關乎容量與上下文，並非宣稱重現 2018 年 BooksCorpus 預訓練結果。
+
+殘差與多尺度向量量化在離散表示學習中已有長期紀錄，包括 VQ-VAE~\citep{vandenoord2017vqvae} 以及 SoundStream 一類殘差／多尺度編解碼~\citep{zeghidour2021soundstream}。
+由粗到細的有序潛在結構也與 nested dropout~\citep{rippel2014nested} 相關。
+教師強制期間對輸入碼做腐蝕，是離散碼上的排程噪聲，與 scheduled sampling~\citep{bengio2015scheduled} 同屬廣義家族，但 \sys{} 的時程是\emph{按層}線性內插，並不隨訓練步數退火。
+
+本文只討論正式 \NCM{} 與 \sys{} 的梯度訓練戰役，不是建立在 \sys{} 之上的後續系統綜述。
+
+\section{預備知識}
+\label{sec:prelim}
+
+\subsection{標記、殘差碼與 23 層配置}
+
+設 $\mathcal{T}$ 為 GPT-2 BPE 詞表，並加上 pad 標記。
+本戰役設定中，輸入詞表大小為 $50{,}304$，前綴 pad 編號為 $50{,}257$。
+長度 $L=512$ 的視窗 $x^{1:L}$ 經殘差 VQ 堆疊編成碼 $r_0,\ldots,r_{22}$，長度
+\begin{equation}
+  \ell_k =
+  \begin{cases}
+    (k+1)^2 & k=0,\ldots,21,\\
+    512 & k=22,
+  \end{cases}
+  \label{eq:ell}
+\end{equation}
+也就是平方配置 $1^2,2^2,\ldots,22^2$，並以 $512$ 取代 $23^2=529$。
+各層長度總和為 $4307$。
+第 $k$ 層的每一格從大小為 $4096$ 的碼本中選一個索引。
+凍結解碼器 $p_\psi$ 把累積重建映回標記。
+圖~\ref{fig:levels} 示意前段方形層級；附錄~\ref{app:levels} 列出全部長度。
+生成器只預測 $k=1,\ldots,22$（$22$ 個預測層，總長 $4306$）。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.28cm,y=0.28cm,font=\scriptsize]
+\foreach \k/\ell in {0/1,1/4,2/9,3/16,4/25,5/36,6/49,7/64} {
+  \pgfmathsetmacro{\s}{sqrt(\ell)}
+  \fill[blue!15] ({\k*3.2},0) rectangle ++({\s*0.55},{\s*0.55});
+  \draw[blue!50!black] ({\k*3.2},0) rectangle ++({\s*0.55},{\s*0.55});
+  \node at ({\k*3.2+0.35},-1.1) {$k{=}\k$};
+  \node at ({\k*3.2+0.35},-2.0) {$\ell{=}\ell$};
+}
+\node[anchor=west] at (0,-3.4) {早期方形層級（示意比例）。完整配置延續至 $k{=}22$，$\ell{=}512$。};
+\node[anchor=west] at (0,-4.4) {每層碼本大小 $4096$；上下文 $L{=}512$；生成器只預測 $k{=}1..22$。};
+\end{tikzpicture}
+\caption{\sys{} 使用的方形殘差層級配置。第 $0$ 層（一格）在生成時由 \texttt{inference.level0\_unigram} 取樣；第 $1$--$22$ 層為生成器目標。最後一層長度是 $512$，而不是 $23^2=529$。}
+\label{fig:levels}
+\end{figure}
+
+\subsection{生成器分解}
+
+教師強制使用長度為 $1$ 的前綴（pad／結束標記，且 \texttt{raw\_token\_prefix=true}）加上殘差碼。
+因此 transformer 輸入是前綴加上全部 $23$ 層；碼的自然總長為 $1+4307=4308$，而官方 jsonl 所記錄的 \texttt{seq\_len} 是碼部的 $4307$。
+注意力在層與層之間呈區塊對角（Kaggle 上為分塊縮放點積注意力；Flex Attention 關閉）。
+同一層內，每一個碼都在較粗層累積重建的條件下並行預測。
+無條件生成時，先從檢查點上保存的訓練 unigram 抽取 $r_0$，再逐層發出 $r_1,\ldots,r_{22}$，最後解碼成標記。
+圖~\ref{fig:pipeline} 總結兩階段分解。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.42cm and 0.42cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=blue!6},
+  g/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=green!8},
+  o/.style={draw,rounded corners=1pt,align=center,inner sep=4.5pt,fill=orange!10},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (tok) {GPT-2 BPE\\$x^{1:512}$};
+\node[b,right=of tok] (vq) {殘差 VQ-VAE\\分詞器（第一階段後\\凍結）};
+\node[g,right=of vq] (codes) {碼 $r_{0:22}$\\$\sum\ell_k=4307$};
+\node[o,below=1.15cm of codes] (l0) {由 unigram\\抽取 $r_0$};
+\node[g,left=of l0] (gen) {NextConceptTransformer\\$12\times 768\times 12$\\每層並行預測 $r_{1:22}$};
+\node[b,left=of gen] (dec) {VQ 解碼\\$512$ 個標記};
+\draw[arr] (tok)--(vq)--(codes);
+\draw[arr] (codes)--(gen);
+\draw[arr] (l0)--(gen);
+\draw[arr] (gen)--(dec);
+\node[font=\small\bfseries] at ($(tok)!0.5!(codes)+(0,0.85)$) {第一階段：訓練分詞器，然後凍結};
+\node[font=\small\bfseries] at ($(gen)!0.5!(dec)+(0,-0.95)$) {第二階段：對生成器做教師強制};
+\end{tikzpicture}
+\caption{\sys{} 的兩階段分解。分詞器先以標記交叉熵加 VQ 損失訓練，再凍結。生成器以教師強制訓練殘差碼；推論時第 $0$ 層由 unigram 取樣，不是 transformer 的輸出（\texttt{query\_level0=false}，\texttt{predict\_level0=false}）。}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{碼交叉熵與不可比的總量}
+\label{sec:ce}
+
+設 $\ell_k$ 跑過 $22$ 個\emph{被預測}層的長度，$\mathrm{CE}_k$ 為第 $k$ 層的平均交叉熵（對 batch 與該層 $\ell_k$ 格取平均）。
+正式權重~\citep{hui2026ncmgpt1} 在合併後原始碼的 \texttt{level\_weights} 中實現為
+\begin{equation}
+  w_k \;=\; \frac{\ell_k^{-\alpha}}{\sum_j \ell_j^{1-\alpha}},
+  \label{eq:wk}
+\end{equation}
+並滿足 $\sum_k \ell_k\, w_k = 1$。
+因此加權生成器項是逐位置碼交叉熵的加權平均。
+當 $\alpha=0$ 且 $\mathrm{mid\_aux}=0$ 時，這就是論文 ELBO：每個碼\emph{位置}權重相同，較長的細層主導純量總和。
+當 $\alpha>0$ 時，質量移向較短層；這是對 ELBO 的書面偏離。
+還可以再加上 $\mathrm{mid\_aux}\cdot \overline{\mathrm{CE}}_{\mathrm{mid}}$，其中 $\overline{\mathrm{CE}}_{\mathrm{mid}}$ 是預測層交叉熵中央三分之一的平均（第~\ref{sec:midaux} 節）。
+開啟該項時，日誌中的純量 \texttt{loss} 與 \texttt{val\_loss} 含此項，故不得與先前總量相比。
+
+日誌中的三帶純量是另一類物件。
+在訓練腳本裡，
+$\mathrm{ce\_first}=\mathrm{CE}_{0}$，
+$\mathrm{ce\_mid}=\mathrm{CE}_{\lfloor K/2\rfloor}$，
+$\mathrm{ce\_last}=\mathrm{CE}_{K-1}$，
+其中 $K=22$ 為預測層數。
+因此 $\mathrm{ce\_first}$ 是最粗的\emph{預測}層（長度 $4$，不是長度為 $1$ 的 unigram 層）；
+$\mathrm{ce\_mid}$ 是中間那一個預測層（長度 $144$）；
+$\mathrm{ce\_last}$ 是最細層（長度 $512$）。
+它們是每層平均，不是 $\mathrm{mid\_aux}$ 所用的中帶平均，不是加權總和，也不是正確率。
+
+\section{方法}
+\label{sec:method}
+
+\subsection{架構與相對 GPT-1 規模的預定差異}
+\label{sec:arch}
+
+表~\ref{tab:arch} 對照 2018 年 GPT-1 與 \sys{} 戰役設定。
+分詞器是多尺度殘差 VQ-VAE，\texttt{embed\_dim}$=384$，正式模組中 \texttt{n\_layers} 欄位意義下的 $6$ 個頭（該欄位是頭數，不是堆疊深度），$\texttt{enc\_layers}=0$，$\texttt{dec\_layers}=1$。
+生成器是 $12\times 768\times 12$ 的 \texttt{NextConceptTransformer}，預設 MLP 擴張為 $4\times$（隱藏寬度 $3072$），除非開啟 gated-FFN 旗標；本戰役設定未啟用 SwiGLU 或 GeGLU。
+旋轉編碼（\texttt{rope\_base}$=100000$）、查詢--鍵正規化、區塊對角注意力、\texttt{tie\_heads\_to\_codebook}、\texttt{tie\_heads\_learn\_scale} 與 \texttt{tie\_heads\_bias} 皆開啟。
+並啟用核大小為 $3$、零初始化的後上採樣卷積，以對齊正式開放網路文字設定。
+
+\begin{table}[t]
+\centering
+\caption{相對 GPT-1 規模的預定差異。參數數量取自官方 Kaggle 場次列印（與倉庫 README 實例化計數一致）：分詞器共 $92{,}276{,}480$（非嵌入 $72.76$M）；生成器共 $101{,}688{,}854$（非嵌入 $101{,}376{,}278$）。}
+\label{tab:arch}
+{\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & 2018 GPT-1 & \sys{}（Kaggle 戰役設定） \\
+\midrule
+預測單位 & 下一個標記，$L$ 步 & 殘差碼，$K=23$ 層 \\
+同層之內 & 序列相依的標記 & 全部碼並行 \\
+第 $0$ 層 & --- & unigram 取樣；不是 transformer 目標 \\
+表層詞表 & BPE 約 $4$ 萬 & GPT-2 BPE $+$ pad，$50{,}304$ \\
+分詞器 & 僅 BPE & 殘差 VQ-VAE，而後凍結 \\
+軀幹 & $12\times 768\times 12$，$L=512$ & 同樣寬度與深度，$L=512$ \\
+參數 & 約 $117$M（含標記嵌入） & 生成器 $101.69$M；分詞器另計（$92.28$M） \\
+T4 注意力 & --- & 分塊區塊對角 SDPA；Flex 關閉 \\
+T4 精度 & --- & fp16 $+$ GradScaler（僅當計算能力主版本 $\ge 8$ 才用 bf16） \\
+\bottomrule
+\end{tabularx}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.38cm and 0.35cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=blue!6},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (pref) {前綴\\長度 $1$};
+\node[b,right=of pref] (rope) {RoPE $+$ QK Norm\\區塊對角注意力};
+\node[b,right=of rope] (stk) {$12$ 個區塊\\寬度 $768$，$12$ 頭};
+\node[b,right=of stk] (head) {輸出頭與\\碼本綁定};
+\node[b,right=of head] (out) {每格對\\$4096$ 的對數};
+\draw[arr] (pref)--(rope)--(stk)--(head)--(out);
+\node[below=0.55cm of stk,align=center] {開啟梯度檢查點；後上採樣卷積（核 $3$，零初始化）。\\本堆疊不查詢、也不預測第 $0$ 層。};
+\end{tikzpicture}
+\caption{在 Kaggle T4 上訓練的 \sys{} 生成器軀幹。序列是前綴加殘差碼，不是 $512$ 個標記。輸出頭與 VQ 碼本綁定。}
+\label{fig:arch}
+\end{figure}
+
+生成器小於常被引用的約 $117$M GPT-1 計數，是因為它沒有寬度 $768$、約 $4$ 萬詞的標記嵌入表；它把 VQ 維度 $384$ 投到 $768$，並把輸出頭與 $4096$ 項碼本綁定。
+分詞器是額外模組，含 $23$ 本 $4096\times 384$ 的碼本，以及兩張 $50{,}304\times 384$ 的表層嵌入。
+
+\subsection{訓練配方}
+\label{sec:recipe}
+
+第一階段訓練 VQ 分詞器，損失為標記交叉熵（忽略 padding）加上向量量化損失，共 $100{,}000$ 步；戰役設定中每卡 batch 為 $8$，峰值學習率 $3\times 10^{-4}$，餘弦衰減至 $3\times 10^{-5}$，暖身 $1{,}000$ 步，權重衰減 $0.01$。
+第二階段凍結分詞器，訓練生成器 $100{,}000$ 步，Adam 的 betas 為 $(0.9,0.95)$，峰值學習率 $3\times 10^{-4}$，下限 $3\times 10^{-5}$，暖身 $500$ 步，權重衰減 $0.1$，梯度裁剪 $1.0$。
+合併 pull request 之後的預設 Kaggle 生成器 batch 為每卡 $2$，並開梯度檢查點；第 7、8 版曾用 batch~$4$（第~\ref{sec:throughput} 節）。
+
+語料為 \texttt{lucadiliello/bookcorpusopen}，分割 \texttt{train}，文字欄 \texttt{text}。
+視窗以規則句子切分器打包，上限 \texttt{max\_windows}$=524{,}288$。
+第 7 版寫入打包快取：$2{,}927$ 份文件／$261{,}887{,}015$ 個標記 $\to$ $524{,}288$ 個長度 $512$ 的視窗（訓練 $524{,}032$，驗證 $256$），耗時 $1{,}395$ 秒。
+在上限、按句打包旗標與分詞器 pad／eos 相符時，後續場次重用該快取（第~\ref{sec:kaggle} 節）。
+
+\subsection{腐蝕時程}
+
+教師強制的標籤是乾淨碼。
+\emph{輸入}碼則按層獨立地，以該層碼本做均勻替換腐蝕。
+腐蝕率由最粗層的 $p_{\max}=0.8$ 線性降至最細層的 $p_{\min}=0.2$，
+\begin{equation}
+  p_k \;=\; p_{\max} - (p_{\max}-p_{\min})\,\frac{k}{K-1},\qquad K>1,
+  \label{eq:corrupt}
+\end{equation}
+並且\emph{不}隨訓練步數退火。
+日誌中的 $23$ 層速率向量（輸入含第 $0$ 層）端點為 $0.8$ 與 $0.2$，中間為 $0.5$。
+較後官方 jsonl 裡，\texttt{corrupt\_p\_first}/\texttt{mid}/\texttt{last} 始終為 $0.80/0.50/0.20$。
+圖~\ref{fig:corrupt} 繪出此時程。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.92\linewidth,height=4.3cm,
+  xlabel={層級索引 $k$（輸入碼，含第 $0$ 層）},
+  ylabel={腐蝕率 $p_k$},
+  xmin=0,xmax=22,ymin=0.15,ymax=0.85,
+  xtick={0,7,11,14,22},
+  ytick={0.2,0.5,0.8},
+  grid=major,grid style={gray!25},
+  tick label style={font=\small},
+  label style={font=\small},
+]
+\addplot[thick,blue!70!black,mark=*,mark size=1.1pt] coordinates {
+  (0,0.8)(1,0.772727)(2,0.745455)(3,0.718182)(4,0.690909)(5,0.663636)(6,0.636364)
+  (7,0.609091)(8,0.581818)(9,0.554545)(10,0.527273)(11,0.5)(12,0.472727)(13,0.445455)
+  (14,0.418182)(15,0.390909)(16,0.363636)(17,0.336364)(18,0.309091)(19,0.281818)
+  (20,0.254545)(21,0.227273)(22,0.2)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{官方生成器日誌中的按層輸入碼腐蝕（$p_{\max}=0.8$，$p_{\min}=0.2$）。時程對層級索引為線性，不隨步數衰減。標籤保持乾淨。}
+\label{fig:corrupt}
+\end{figure}
+
+\subsection{Alpha 與中層輔助損失}
+\label{sec:midaux}
+
+設定檔 \texttt{config/gpt1.yaml} 維持 $\alpha=0$，即論文 ELBO。
+合併後的 Kaggle 預設見 \texttt{config/kaggle.yaml}：採 $\alpha=0.5$（這是書面偏離），並外加 $\mathrm{mid\_aux}=0.5$。
+輔助項為
+\begin{equation}
+  \mathrm{mid\_aux}\times \frac{1}{e-s}\sum_{k=s}^{e-1} \mathrm{CE}_k,
+  \qquad (s,e)=\Bigl\lfloor \tfrac{K}{3}\Bigr\rfloor,\;\Bigl\lfloor \tfrac{2K}{3}\Bigr\rfloor,
+  \label{eq:midaux}
+\end{equation}
+其中 $K=22$ 為預測層數，故索引範圍是 $[7,14)$，對應長度 $81$ 至 $225$。
+後續正式文件與戰役接續把第 5 版視為 $\alpha=0$（第 5 版 jsonl 當時尚未記錄 \texttt{alpha} 欄）。
+第 7、8 版記錄 $\alpha=0.5$，沒有 \texttt{mid\_aux} 欄。
+官方 jsonl 中第一筆 $\mathrm{mid\_aux}=0.5$ 是生成器第 $54{,}684$ 步，也就是第 9 版的起點，不是第 8 版。
+圖~\ref{fig:weights} 對照這兩項成分。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw,rounded corners=1pt,align=center,inner sep=5pt},
+  arr/.style={-{Latex},thick}
+]
+\node[box,fill=blue!6] (a0) {$\alpha=0$\\論文 ELBO\\每個位置權重相同\\細層主導總量};
+\node[box,fill=orange!12,right=1.15cm of a0] (a05) {$\alpha=0.5$\\Kaggle 預設\\質量移向較短層\\仍不是針對中帶};
+\node[box,fill=red!12,right=1.15cm of a05] (aux) {$\mathrm{mid\_aux}=0.5$\\自第 $54{,}684$ 步（第 9 版）\\預測層 $[7:14)$ 的平均 CE\\長度 $81$--$225$};
+\draw[arr] (a0)--(a05)--(aux);
+\node[below=0.7cm of a05,align=center,text width=0.95\linewidth] {純量 \texttt{loss} 與 \texttt{val\_loss} 在每個箭頭處改變意義。\\$\mathrm{ce\_first}$、$\mathrm{ce\_mid}$、$\mathrm{ce\_last}$ 與 $\mathrm{ce\_levels}$ 仍是原始每層平均，始終可比較。};
+\end{tikzpicture}
+\caption{官方戰役使用的層級權重配方。倉庫檔案 \texttt{config/gpt1.yaml} 維持 $\alpha=0$、無 $\mathrm{mid\_aux}$。Kaggle 的 $\alpha=0.5$ 與 $\mathrm{mid\_aux}=0.5$ 是書面偏離，不是對 ELBO 的默默升級。}
+\label{fig:weights}
+\end{figure}
+
+\subsection{Kaggle 場次設計}
+\label{sec:kaggle}
+
+每場官方訓練實質上啟動
+\begin{verbatim}
+python scripts/train_kaggle.py --hours 11.5 --reserve_minutes 15 \
+    --output_dir ... --config config/kaggle.yaml \
+    --batch_size {2 or 4} --gradient_checkpointing
+\end{verbatim}
+並開啟 Internet、加速器選 GPU T4 x2，以 Save \& Run All 執行。
+驅動程式在分詞器已完成時跳過該階段，若已有 \texttt{packed\_windows.pt} 則複製，再從 \texttt{latest.pt} 續訓生成器。
+在 T4（計算能力 $7.5$）上，訓練使用分塊區塊對角 SDPA，關閉 Flex Attention，以 fp16 加 GradScaler 運行，並開梯度檢查點。
+\texttt{torch.compile} 已關閉。
+
+第 6 版曾克隆尚在進行中的打包輪詢分支，跳過已完成的分詞器，並從第 $27{,}595$ 步續訓生成器，但在打包期間、任何訓練步之前失敗。
+第 $1$ 卡在取得打包結果的路徑裡卡在 NCCL barrier，而第 $0$ 卡仍在按句打包 $524{,}288$ 個視窗。
+NCCL 看門狗在一次集體通訊逾時 $600{,}068$~ms 後中止。
+此後由第 7 版起使用的修正是：其他進程輪詢打包快取檔，打包進行時不進入集體通訊；第 $0$ 卡以原子替換發布該檔。
+圖~\ref{fig:resume} 繪出續訓路徑。
+
+自第 7 版起，驗證每 $1{,}000$ 步在 rank~$0$ 執行，只做前向，batch 為 $1$，對象是打包池末尾的 $256$ 個保留視窗。
+第一筆實測驗證記錄是第 $28{,}000$ 步，時間為 $2026$-$11$-$18$~$12$:$14$:$52$ Asia/Hong\_Kong。
+官方歷史 jsonl 中，第 5 版沒有驗證記錄。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.35cm and 0.4cm,
+  b/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=blue!6},
+  r/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=red!12},
+  g/.style={draw,rounded corners=1pt,align=center,inner sep=4pt,fill=green!10},
+  arr/.style={-{Latex},thick}
+]
+\node[b] (prev) {上一場 COMPLETE\\kernel 產出};
+\node[b,right=of prev] (tok) {分詞器\\是否已完成？\\若是則跳過};
+\node[g,right=of tok] (pack) {打包快取\\命中：重用\\未命中：第 0 卡打包，\\其餘輪詢};
+\node[b,right=of pack] (res) {從 latest.pt\\續訓生成器};
+\node[b,right=of res] (train) {訓練至時間預算\\或 $100{,}000$ 步};
+\draw[arr] (prev)--(tok)--(pack)--(res)--(train);
+\node[r,below=0.85cm of pack] (v6) {第 6 版：同伴在打包期間進入 NCCL barrier；\\看門狗逾時；沒有訓練步};
+\draw[arr,dashed] (v6)--(pack);
+\end{tikzpicture}
+\caption{打包輪詢修正之後的官方 Kaggle 續訓流程。第 6 版是反面例子，說明何以改為輪詢、而不在打包時使用 NCCL barrier。後續場次在重用打包檔時會印出 \texttt{cache=hit}。}
+\label{fig:resume}
+\end{figure}
+
+\section{實驗}
+\label{sec:experiments}
+
+\subsection{規程}
+\label{sec:protocol}
+
+除非另有說明，以下每一項指標都讀自貫穿第 10 版的官方銜接生成器歷史 jsonl（$2{,}005$ 筆記錄，最後一步為 $100{,}000$），並輔以各場次狀態檔，以及內容完整的 kernel 日誌。
+jsonl 中的時間已是 Asia/Hong\_Kong（\texttt{+08:00}）。
+我們不會在沒有狀態檔或明確續訓行的情況下，把最後日誌步默認升為檢查點步，也不臆造缺失的帶狀數值。
+
+驗證集是同一份已打包 BookCorpus Open 池末尾的 $256$ 個視窗，不是另行抽樣的語料，也不是 GLUE 分割。
+所謂「一步」是一次優化器步驟。
+每步標記數等於（每卡 batch）$\times$（世界大小 $2$）$\times 512$：batch~$2$ 時為每步 $2{,}048$ 個標記，batch~$4$ 時為 $4{,}096$。
+第~\ref{sec:throughput} 節的吞吐中位數略去每場前二十筆日誌作為熱身。
+
+\subsection{戰役版本第 5--10 版}
+\label{sec:campaign}
+
+表~\ref{tab:sessions} 是場次總帳。
+官方歷史 jsonl 每 $50$ 步記錄一次，因此受時間預算中止的場次，其最後 jsonl 步通常略早於 \texttt{status.json} 中的檢查點步。
+
+\begin{table}[t]
+\centering
+\caption{官方 \sys{} 生成器戰役，硬體為 Kaggle Tesla T4~$\times$~2。檢查點步來自 \texttt{status.json} 或明確的續訓／存檔行。最後 jsonl 是該場歷史中的最後一筆。第 6 版沒有訓練步。}
+\label{tab:sessions}
+\setlength{\tabcolsep}{3.2pt}
+{\scriptsize
+\begin{tabular}{@{}llrrll@{}}
+\toprule
+Kernel & 結果 & 檢查點步 & 最後 jsonl & 配方 & 備註 \\
+\midrule
+第 5 版 & 已完成的一場 & $27{,}595^{\dagger}$ & $27{,}550$ & $\alpha=0$（當時未記入） & batch $2$；無實測驗證 \\
+第 6 版 & ERROR & --- & --- & --- & 打包／NCCL 掛起 \\
+第 7 版 & COMPLETE，exit $0$ & $40{,}457$ & $40{,}450$ & $\alpha=0.5$ & batch $4$；寫入打包快取；首次驗證 \\
+第 8 版 & COMPLETE，exit $0$ & $54{,}683$ & $54{,}650$ & $\alpha=0.5$ & batch $4$；cache=hit；時間預算 $11.25$h \\
+第 9 版 & COMPLETE，exit $0$ & $80{,}930$ & $80{,}900$ & $\alpha=0.5$，$\mathrm{mid\_aux}=0.5$ & batch $2$；時間預算 $11.25$h \\
+第 10 版 & COMPLETE，exit $0$ & $100{,}000$ & $100{,}000$ & 同第 9 版 & \texttt{finished=true}；跳過分詞器 \\
+\bottomrule
+\end{tabular}}
+
+{\scriptsize $^{\dagger}$第 5 版檢查點步依官方第 7 版續訓行（「resumed generator \ldots at step $27595$」）。本次撰寫未再打開第 5 版的 \texttt{status.json} 樹；第 5 版最後 jsonl 步為 $27{,}550$。}
+\end{table}
+
+\paragraph{第 5 版。}
+第一場官方長程生成器訓練，在 jsonl 中自 $2026$-$11$-$15$~$14$:$23$:$42$ 至 $2026$-$11$-$16$~$01$:$33$:$42$ Asia/Hong\_Kong（$552$ 點，第 $1$--$27{,}550$ 步）。
+下一場官方訓練從檢查點第 $27{,}595$ 步續接。
+首步配置顯存為 $3.129$~GiB；熱身後中位數為 $3.266$~GiB。
+
+\paragraph{第 6 版。}
+此 kernel 是錯誤，不是結果，沒有推進官方訓練步。
+
+\paragraph{第 7 版。}
+因時間預算結束，exit~$0$，檢查點 $40{,}457$。
+本場打包 $2{,}927$ 份文件／$261{,}887{,}015$ 個標記為 $524{,}288$ 個視窗（寫入快取），列印表~\ref{tab:arch} 的參數數量，記錄 $\alpha=0.5$，並在第 $28{,}000$ 步產生首次實測驗證。
+每卡 batch 為 $4$。
+
+\paragraph{第 8 版。}
+自 $40{,}457$ 續訓，cache=hit，batch~$4$，$\alpha=0.5$，無 $\mathrm{mid\_aux}$。
+日誌寫明「time budget reached after $11.25$ h at step $54683$; saving」，然後 exit~$0$。
+狀態為第 $54{,}683$ 步，\texttt{finished: false}。
+
+\paragraph{第 9 版。}
+官方第一筆 $\mathrm{mid\_aux}=0.5$ 出現在第 $54{,}684$ 步，時間 $2026$-$11$-$22$~$08$:$37$:$40$ Asia/Hong\_Kong，當場 \texttt{hours} 欄為 $0.011$，與完整約 $23$ 分鐘重新打包不符，而與快取重用相符。
+本文所能取得的第 9 版 kernel 日誌是中段截尾，本身不含打包行；第 8、10 版日誌則明確印出 \texttt{cache=hit}。
+狀態：第 $80{,}930$ 步，\texttt{finished: false}，exit~$0$，並註明「time budget reached after $11.25$ h」。
+
+\paragraph{第 10 版。}
+自 $80{,}930$ 續訓，跳過分詞器，打包 \texttt{cache=hit}，batch~$2$，$\alpha=0.5$，$\mathrm{mid\_aux}=0.5$。
+兩個階段皆完成，exit~$0$，在 $100{,}000/100{,}000$ 步 \texttt{finished=true}。
+最後 jsonl 時間為 $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong。
+Kernel 日誌的最大時間戳為 $29{,}525$~s（牆鐘 $8.20$~h）；最後一步的生成器時間預算欄為 $8.163$~h。
+
+後續每一場的分詞器狀態檔都記錄為已在第 $100{,}000$ 步完成，並自第 7 版起跳過（第 6 版的嘗試也已跳過）。
+本文並未重新量測貫穿第 $100{,}000$ 步的完整分詞器 jsonl，因此不以完成曲線的形式報告分詞器最終交叉熵或重建正確率。
+
+\subsection{訓練與驗證曲線}
+\label{sec:curves}
+
+圖~\ref{fig:curves} 繪出官方訓練損失、訓練 $\mathrm{ce\_last}$，以及驗證三帶。
+淺色軌跡是每 $50$ 步的原始紀錄；實線訓練曲線是 $21$ 筆日誌點的滾動中位數（約 $1{,}050$ 步）。
+垂直接續線標出 $\alpha=0.5$ 的第一筆官方紀錄（第 $27{,}596$ 步）與 $\mathrm{mid\_aux}=0.5$ 的第一筆（第 $54{,}684$ 步）。
+第二條接續處紫色總損失的跳升，是目標函數改變，而不是碼交叉熵突然崩潰：$\mathrm{ce\_last}$ 與驗證三帶繼續平滑前進。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/training_val_curves.png}
+\caption{官方 \sys{} 生成器歷史，直至第 $100{,}000$ 步（$2{,}005$ 筆 jsonl）。純量訓練與驗證總損失以三種配方顏色繪出，不得跨越虛線接續處比較。訓練 $\mathrm{ce\_last}$ 與三條驗證 CE 帶是原始每層平均，始終可比較。最後一筆訓練損失 $7.557$ 是單步噪聲；最後 $21$ 筆日誌的中位數為 $7.101$（中位數 $\mathrm{ce\_last}$ 為 $1.453$）。}
+\label{fig:curves}
+\end{figure}
+
+表~\ref{tab:val} 列出各里程碑的保留集指標。
+第 $54{,}000$ 步是無 $\mathrm{mid\_aux}$ 段的最後一次驗證，$\mathrm{val\_loss}=4.214$，$\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.588/5.481/1.253$。
+（稍早一張圖表所用的摘要 JSON 在此步省略了 $\mathrm{val\_ce\_first}$；此處數值讀自官方 jsonl。）
+第 $80{,}000$ 步，$\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.565/5.405/1.203$，$\mathrm{val\_loss}=6.893$（含 $\mathrm{mid\_aux}$）。
+第 $100{,}000$ 步，$\mathrm{val\_ce\_first}/\mathrm{mid}/\mathrm{last}=4.595/5.375/1.177$，$\mathrm{val\_loss}=6.842$（含 $\mathrm{mid\_aux}$，不可與 $4.214$ 對讀）。
+圖~\ref{fig:valce} 展示自首次實測驗證起、始終可比較的三帶。
+
+\begin{table}[t]
+\centering
+\caption{官方 jsonl 中的保留集每層交叉熵與純量 \texttt{val\_loss}。第 $54{,}684$ 步之後的總量含 $\mathrm{mid\_aux}=0.5$，不得與先前總量相比。三帶全程可比較。}
+\label{tab:val}
+{\small
+\begin{tabular}{@{}rrrrrc@{}}
+\toprule
+步數 & $\mathrm{val\_ce\_first}$ & $\mathrm{val\_ce\_mid}$ & $\mathrm{val\_ce\_last}$ & $\mathrm{val\_loss}$ & $\mathrm{mid\_aux}$ \\
+\midrule
+$28{,}000$ & $4.745$ & $5.721$ & $1.477$ & $4.499$ & 無 \\
+$40{,}000$ & $4.702$ & $5.545$ & $1.318$ & $4.297$ & 無 \\
+$54{,}000$ & $4.588$ & $5.481$ & $1.253$ & $4.214$ & 無 \\
+$60{,}000$ & $4.608$ & $5.480$ & $1.267$ & $7.010$ & $0.5$ \\
+$80{,}000$ & $4.565$ & $5.405$ & $1.203$ & $6.893$ & $0.5$ \\
+$100{,}000$ & $4.595$ & $5.375$ & $1.177$ & $6.842$ & $0.5$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/val_ce_bands.png}
+\caption{$256$ 個保留視窗上的驗證碼交叉熵三帶，自第 $28{,}000$ 步首次實測驗證起每 $1{,}000$ 步一筆。這些曲線是原始每層平均，可跨越 $\mathrm{mid\_aux}$ 接續處閱讀。$\mathrm{val\_ce\_mid}$ 是中間那一個預測層（長度 $144$），不是 $[7:14)$ 的 mid-aux 平均。}
+\label{fig:valce}
+\end{figure}
+
+\subsection{每層交叉熵}
+\label{sec:perlevel}
+
+圖~\ref{fig:perlevel} 展示第 $54{,}000$、$80{,}000$ 與 $100{,}000$ 步時，全部 $22$ 個預測層的驗證交叉熵。
+輪廓穩定：中解析處有一高峰（大約長度 $81$--$225$，即 $\mathrm{mid\_aux}$ 帶），其後較細殘差層下降，最細層（$\ell=512$）明顯更低。
+從 $54{,}000$ 到 $100{,}000$，多數中層與細層輕微下降；$\mathrm{val\_ce\_last}$ 自 $1.253$ 降至 $1.177$。
+最粗預測層相對平坦（兩端為 $4.588$ 與 $4.595$，第 $80{,}000$ 步為 $4.565$）。
+中解析高峰在預算結束時仍是最高帶：第 $100{,}000$ 步 $\mathrm{val\_ce\_mid}=5.375$，對照第 $54{,}000$ 步的 $5.481$。
+這正是 $\mathrm{mid\_aux}$ 瞄準長度 $81$--$225$ 的原因；我們報告這段移動，但不宣稱輔助項已被識別為中帶下降的唯一原因，因為同一 $\alpha=0.5$ 下還繼續跑了 $45{,}317$ 步。
+這些仍是 $4096$ 向碼本上偏高的絕對交叉熵：$\mathrm{val\_ce\_last}=1.177$ 遠低於均勻基線 $\log 4096\approx 8.318$，但本文不把這些數字換成標記困惑度或 GLUE 分數。
+
+訓練與驗證 $\mathrm{ce\_last}$ 也值得分開來看。
+最後一個訓練步較吵雜（總損失 $7.557$，$\mathrm{ce\_last}=1.861$）；最後 $21$ 點的訓練中位數 $\mathrm{ce\_last}$ 為 $1.453$，而保留集 $\mathrm{val\_ce\_last}=1.177$。
+訓練 $\mathrm{ce\_last}$ 是在輸入碼腐蝕下測得；驗證則是在乾淨保留視窗上的前向傳遞，因此驗證帶低於嘈雜的最後訓練步是預期中的，單憑這一點並不能宣稱已超越 BookCorpus Open 的泛化。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/per_level_val_ce.png}
+\caption{三個官方里程碑的保留集每層平均交叉熵。陰影區間是 $\mathrm{mid\_aux}$ 的索引範圍 $[7:14)$（長度 $81$--$225$）。第 $0$ 層不是生成器目標，故不在圖中。三條曲線可比較；第 $80{,}000$ 與 $100{,}000$ 步的純量總損失不可與第 $54{,}000$ 步的總損失相比。}
+\label{fig:perlevel}
+\end{figure}
+
+\subsection{Kaggle T4 上的吞吐與記憶體}
+\label{sec:throughput}
+
+圖~\ref{fig:thru} 與表~\ref{tab:thru} 報告熱身後的場次中位數，以及首筆紀錄的顯存。
+Batch~$4$（第 7、8 版）在中位數 $4.06$~GiB 下裝得下，沒有 OOM，但每秒標記數並未隨標記 batch 加倍而上升，每秒步數則降至約 $0.34$--$0.36$。
+因此第 9、10 版回到 batch~$2$，恢復約 $0.69$ steps/s、顯存 $3.27$~GiB。
+這一決定寫在 pull request~\#1 中，為的是 $100{,}000$ 步的時間預算，而不是因為 batch~$4$ 發生 OOM。
+第 10 版熱身後中位數為 $0.693$ steps/s、$1{,}420$ tokens/s，顯存 $3.266$~GiB（首筆紀錄 $3.188$~GiB）。
+
+\begin{table}[t]
+\centering
+\caption{官方 jsonl 測得的 Kaggle T4~$\times$~2 吞吐（略去二十筆熱身日誌後的中位數）。顯存為日誌中的 \texttt{max\_memory\_allocated}（GiB）。}
+\label{tab:thru}
+{\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+場次 & 每卡 batch & 中位 steps/s & 中位 tok/s & 首筆顯存（GiB） & 中位顯存（GiB） \\
+\midrule
+第 5 版 & $2$ & $0.687$ & $1{,}406$ & $3.129$ & $3.266$ \\
+第 7 版 & $4$ & $0.342$ & $1{,}401$ & $4.029$ & $4.063$ \\
+第 8 版 & $4$ & $0.364$ & $1{,}489$ & $4.029$ & $4.063$ \\
+第 9 版 & $2$ & $0.687$ & $1{,}407$ & $3.188$ & $3.266$ \\
+第 10 版 & $2$ & $0.693$ & $1{,}420$ & $3.188$ & $3.266$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/throughput_memory.png}
+\caption{Tesla T4~$\times$~2 上各官方場次的吞吐與配置顯存。Batch~$4$ 提高顯存、降低 steps/s；tokens/s 仍約在 $1{,}400$--$1{,}490$，不足以在以步數為預算的戰役中繼續使用 batch~$4$。}
+\label{fig:thru}
+\end{figure}
+
+\subsection{與小型 GPT 基線比較時的限制}
+\label{sec:baseline}
+
+另有一個小型 transformer 訓練了 $2{,}500$ 步，採用兩種層正規化位置（Pre-LN 與 Post-LN）。它是 MiniGPT 風格的字元級模型，\texttt{block\_size}=$64$，$4$ 層 $\times$ 寬度 $128$ $\times$ $4$ 頭，詞表為 $65$ 個字元。
+文本領域是 Tiny Shakespeare，可由紀錄中的評估提示與樣本（例如 \texttt{ROMEO:}、\texttt{First Citizen:}）得到佐證。
+它\emph{不是} 2018 年 OpenAI GPT-1 論文曲線，不是 BooksCorpus 或 BookCorpus Open 上的訓練，也不是 GPT-1 規模的 BPE 語言模型。
+在 $2{,}500$ 步時，紀錄的驗證數字為：Pre-LN $\mathrm{val\_loss}=1.5896$，$\mathrm{val\_ppl}=4.902$；Post-LN $\mathrm{val\_loss}=1.6463$，$\mathrm{val\_ppl}=5.188$。
+該次運行記錄的參數數量為 $809{,}856$（Pre-LN）與 $809{,}600$（Post-LN）。
+這些數字並未為本文重跑，而是取自既有紀錄摘要。
+
+圖~\ref{fig:base} 把 NCM-GPT1 的 $\mathrm{ce\_last}$ 與兩條 Tiny Shakespeare 驗證損失放在共同的\emph{規劃步數百分比}橫軸上，目的只是阻止直接疊圖解讀。
+橫軸並不對齊牆鐘時間、標記預算、batch、詞表或損失定義。
+NCM-GPT1 總量是教師強制腐蝕下的多層加權碼交叉熵；基線則是字元級下一符號交叉熵。
+兩者不能用單一損失數字排名。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/incomparable_baseline.png}
+\caption{警示用疊圖，不是評比。橫軸是各訓練自己規劃步數的百分比（$100{,}000$ 對 $2{,}500$）。水平點線標出 Tiny Shakespeare 在 $2{,}500$ 步的 Pre-LN 與 Post-LN 驗證損失。這些損失與 NCM-GPT1 碼交叉熵不在同一尺度，且該基線也不是 2018 年 OpenAI GPT-1 的 BooksCorpus 結果。}
+\label{fig:base}
+\end{figure}
+
+\section{限制與本文所不宣稱之事}
+\label{sec:limits}
+
+這是一篇訓練戰役論文，並不宣稱 \sys{} 已追平或超過正式 \NCM{} 論文數字、GPT-1，或任何後續系統。
+
+\begin{itemize}
+\item \textbf{沒有正式任務分數。} 我們沒有為 \sys{} 跑 GLUE，也沒有跑 2018 年 OpenAI GPT-1 的 BooksCorpus 正式評測。這些分數不以代理方式估計。
+\item \textbf{總量不可比。} 純量 \texttt{loss} 與 \texttt{val\_loss} 在 $\alpha$ 或 $\mathrm{mid\_aux}$ 變更之後不可比，也不可與小型字元級 GPT 基線相比。
+\item \textbf{驗證範圍。} $256$ 個保留視窗是同一份已打包 BookCorpus Open 池的末尾。這是訓練域內的保留檢查，不是另一套基準套件。
+\item \textbf{分詞器最終曲線未經重測。} 分詞器已達 $100{,}000$ 步，其後皆跳過。本文不發布已完成的分詞器損失／正確率曲線，因為撰寫時未再打開完整分詞器 jsonl。中途快照不以完成結果對待。
+\item \textbf{本文不釋出權重。} 我們不納入模型權重，也不宣稱 Hugging Face 發行。
+\item \textbf{倉庫快照。} 紀錄來源是 pull request~\#1 合併後的 \texttt{main}，提交 \texttt{007e55b0\ldots 3750}。該提交含 T4／中層輔助訓練原始碼，以及 \texttt{notebooks/} 下一份通用的 Kaggle 訓練筆記本。我們不宣稱第 9、10 版的場次筆記本或最終戰役圖表已提交至倉庫。
+\item \textbf{範圍之外。} 中文語料訓練與 Colab 續訓不屬於本文所報告的官方 Kaggle 第 5--10 版 BookCorpus 戰役，其結果亦不在此呈現。
+\item \textbf{NCM-iWSP-GPT1} 是較後、分開的工作線，本文不予評估。
+\item \textbf{生成品質} 此處不計分。戰役設定中有適應性提前停止與空間展開，但本文不把它們作為已測量的生成結果來報告。
+\end{itemize}
+
+\section{結論}
+\label{sec:conclusion}
+
+\sys{} 是一個 GPT-1 規模的正式下一概念模型，以梯度下降在開放 BookCorpus 重建語料上訓練，並在多場 Kaggle Tesla T4~$\times$~2 戰役中達到計劃的 $100{,}000$ 個生成器步。
+分詞器先訓練再凍結；生成器經打包輪詢修正續訓，並經歷對論文 ELBO 的兩項書面偏離：$\alpha=0.5$ 與 $\mathrm{mid\_aux}=0.5$。
+誠實的進度訊號是每層碼交叉熵。
+在保留集末尾，$\mathrm{val\_ce\_last}$ 從加入輔助項前最後一次驗證（第 $54{,}000$ 步）的 $1.253$ 走到第 $100{,}000$ 步的 $1.177$，而中解析層仍是最難的一帶。
+純量總損失不得跨越這些接續處比較，也不得與小型字元級 Tiny Shakespeare transformer 比較。
+本文不宣稱 GLUE 或 2018 年正式 GPT-1 分數。
+已合併的公開原始碼位於 \texttt{007e55b0b2c937831ca4e2a4c2bb7ca77b373750}；本文本身不釋出權重。
+
+\appendix
+\section{層級長度}
+\label{app:levels}
+
+表~\ref{tab:levels} 列出 $23$ 個殘差層。
+$\mathrm{ce\_first}/\mathrm{ce\_mid}/\mathrm{ce\_last}$ 與 $\mathrm{mid\_aux}$ 所用的預測層索引比 $k$ 少一，因為第 $0$ 層不是生成器目標。
+當 $K=22$ 時，$\mathrm{ce\_mid}$ 使用索引 $\lfloor 22/2\rfloor=11$（長度 $144$），$\mathrm{mid\_aux}$ 使用 $[7,14)$。
+
+\begin{table}[h]
+\centering
+\caption{殘差層長度 $\ell_k$。生成器預測 $k=1,\ldots,22$。}
+\label{tab:levels}
+{\small
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+$k$ & $\ell_k$ & $k$ & $\ell_k$ & $k$ & $\ell_k$ & $k$ & $\ell_k$ \\
+\midrule
+$0$ & $1$ & $6$ & $49$ & $12$ & $169$ & $18$ & $361$ \\
+$1$ & $4$ & $7$ & $64$ & $13$ & $196$ & $19$ & $400$ \\
+$2$ & $9$ & $8$ & $81$ & $14$ & $225$ & $20$ & $441$ \\
+$3$ & $16$ & $9$ & $100$ & $15$ & $256$ & $21$ & $484$ \\
+$4$ & $25$ & $10$ & $121$ & $16$ & $289$ & $22$ & $512$ \\
+$5$ & $36$ & $11$ & $144$ & $17$ & $324$ &  &  \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{設定預設值}
+\label{app:config}
+
+表~\ref{tab:cfg} 記錄解讀官方運行時必須對齊的預設值。
+數值取自第 10 版場次的 \texttt{config.yaml}，以及合併後倉庫中的 \texttt{config/kaggle.yaml} 與 \texttt{config/gpt1.yaml}。
+
+\begin{table}[h]
+\centering
+\caption{部分設定預設值。Kaggle 的 $\alpha$ 與 $\mathrm{mid\_aux}$ 偏離 \texttt{gpt1.yaml}。}
+\label{tab:cfg}
+{\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+項目 & \texttt{gpt1.yaml}（倉庫） & 官方 Kaggle 戰役 \\
+\midrule
+$\alpha$ & $0$（論文 ELBO） & 自第 7 版起為 $0.5$ \\
+$\mathrm{mid\_aux}$ & $0$（不存在／未用） & 自第 9 版第 $54{,}684$ 步起為 $0.5$ \\
+生成器每卡 batch & 不是 T4 預設 & $2$（第 5、9、10 版）；第 7--8 版為 $4$ \\
+Flex Attention & 在 \texttt{gpt1.yaml} 中開啟 & 關閉（分塊區塊 SDPA） \\
+精度 & 計算能力主版本 $\ge 8$ 時用 bf16 & T4：fp16 $+$ GradScaler \\
+梯度檢查點 & 可選 & 開啟 \\
+\texttt{max\_windows} & --- & $524{,}288$ \\
+\texttt{val\_every}／\texttt{val\_windows} & --- & $1{,}000$／$256$，rank $0$，batch $1$ \\
+\texttt{corrupt\_p\_max}／\texttt{p\_min} & $0.8$／$0.2$ & 相同，按層而非按步 \\
+語料 & 不固定於單一託管集合 & \texttt{lucadiliello/bookcorpusopen} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{官方場次時鐘}
+\label{app:clocks}
+
+表~\ref{tab:clocks} 列出已核對的首筆與末筆 jsonl 時間戳（Asia/Hong\_Kong），以及場次時間預算欄。
+
+\begin{table}[h]
+\centering
+\caption{各場生成器 jsonl 時鐘。第 10 版的 kernel 牆鐘在正文另行給出（$29{,}525$~s）。}
+\label{tab:clocks}
+{\small
+\begin{tabular}{@{}llllr@{}}
+\toprule
+場次 & 首筆 jsonl & 末筆 jsonl & 首步 & 小時欄（最後） \\
+\midrule
+第 5 版 & $2026$-$11$-$15$ $14$:$23$:$42$ & $2026$-$11$-$16$ $01$:$33$:$42$ & $1$ & $11.232$ \\
+第 7 版 & $2026$-$11$-$18$ $11$:$53$:$21$ & $2026$-$11$-$18$ $22$:$43$:$43$ & $27{,}596$ & $11.245$ \\
+第 8 版 & $2026$-$11$-$21$ $14$:$54$:$44$ & $2026$-$11$-$22$ $02$:$07$:$35$ & $40{,}458$ & $11.225$ \\
+第 9 版 & $2026$-$11$-$22$ $08$:$37$:$40$ & $2026$-$11$-$22$ $19$:$51$:$18$ & $54{,}684$ & $11.238$ \\
+第 10 版 & $2026$-$11$-$22$ $20$:$09$:$45$ & $2026$-$11$-$23$ $04$:$18$:$33$ & $80{,}931$ & $8.163$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{第 10 版場次牆鐘}
+\label{app:v10wall}
+
+對第 10 版，我們區分兩種均已核對的時鐘。
+最後一筆 jsonl 中的生成器時間預算欄為 $8.162981$~h。
+Kernel 日誌的最大事件時間戳為 $29{,}525.328$~s，即場次牆鐘 $8.201$~h，其中 \texttt{exit 0} 出現在 $29{,}511$~s。
+歷史紀錄的最後時間戳為 $2026$-$11$-$23$~$04$:$18$:$33$ Asia/Hong\_Kong。
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
